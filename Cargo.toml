@@ -1,0 +1,19 @@
+[package]
+name = "imageconvert"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+
+[dependencies]
+eframe = "0.37"
+rfd = "0.18"
+
+# Only used to open existing images. AVIF is left out on purpose.
+[dependencies.image]
+version = "0.25.10"
+default-features = false
+features = ["rayon", "png", "jpeg", "webp", "bmp", "tiff"]
+
+[profile.release]
+lto = "thin"
+strip = true
