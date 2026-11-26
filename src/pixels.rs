@@ -26,6 +26,35 @@ pub struct Preview {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// Halved copies, each half the size of the one before (width, height, RGBA), so the
+    /// GPU reads a small copy when the image is shown small.
+    pub mips: Vec<(u32, u32, Vec<u8>)>,
+}
+
+/// Halves RGBA pixels with a 2x2 average, down to 1 pixel.
+fn mips(mut width: u32, mut height: u32, rgba: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
+    let mut levels: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+    while width > 1 || height > 1 {
+        let src = levels.last().map_or(rgba, |l| l.2.as_slice());
+        // The sizes the GPU expects for each level: halved, rounded down, at least 1.
+        let (w, h) = ((width / 2).max(1), (height / 2).max(1));
+        let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+        for y in 0..h {
+            let (y0, y1) = ((y * 2) as usize, ((y * 2 + 1).min(height - 1)) as usize);
+            for x in 0..w {
+                let (x0, x1) = ((x * 2) as usize, ((x * 2 + 1).min(width - 1)) as usize);
+                let at =
+                    |x: usize, y: usize, c: usize| src[(y * width as usize + x) * 4 + c] as u32;
+                for c in 0..4 {
+                    let sum = at(x0, y0, c) + at(x1, y0, c) + at(x0, y1, c) + at(x1, y1, c);
+                    out.push(((sum + 2) / 4) as u8);
+                }
+            }
+        }
+        levels.push((w, h, out));
+        (width, height) = (w, h);
+    }
+    levels
 }
 
 impl Image {
@@ -115,10 +144,31 @@ impl Image {
                 }
             }
         }
+        let mips = mips(width, height, &rgba);
         Preview {
             width,
             height,
             rgba,
+            mips,
+        }
+    }
+
+    /// The `w` x `h` pixels starting at `x`, `y`.
+    pub fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> Image {
+        let px = self.channels as usize * self.bits as usize / 8;
+        let row = self.width as usize * px;
+        let mut data = Vec::with_capacity(w as usize * h as usize * px);
+        for line in y..y + h {
+            let start = line as usize * row + x as usize * px;
+            data.extend_from_slice(&self.data[start..start + w as usize * px]);
+        }
+        Image {
+            width: w,
+            height: h,
+            channels: self.channels,
+            bits: self.bits,
+            data,
+            icc: self.icc.clone(),
         }
     }
 }

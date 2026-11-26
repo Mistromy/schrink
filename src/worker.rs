@@ -17,12 +17,23 @@ pub struct Encoded {
     pub time: Duration,
     /// Time to decode the result, as a viewer would.
     pub decode_time: Duration,
+    /// Time to compute the score, and to prepare the result for display.
+    pub score_time: Duration,
+    pub preview_time: Duration,
+    /// From the start of the job until the result was ready.
+    pub total: Duration,
     /// Output size, which differs from the source when resized.
     pub width: u32,
     pub height: u32,
     pub format: Format,
     /// SSIMULACRA2 against the source (resized, if resizing).
     pub score: Option<f64>,
+    /// The score is being computed and arrives later as `Event::Scored`.
+    pub scoring: bool,
+    /// Only this part of the image was encoded, as fractions (x0, y0, x1, y1).
+    pub region: Option<[f32; 4]>,
+    /// Encoded pixels as a share of the whole image: 1 unless only a region was encoded.
+    pub fraction: f64,
     /// Quality chosen by a target search, and how many encodes it took.
     pub found_quality: Option<f32>,
     pub tries: u32,
@@ -35,11 +46,26 @@ pub struct Encoded {
 pub enum Event {
     Opened(u64, Result<Arc<Source>, String>),
     Encoded(u64, Result<Encoded, String>),
+    /// The score of an encode, computed after it was shown, and how long that took.
+    Scored(u64, Option<f64>, Duration),
 }
+
+/// A score still to compute, after the result was sent.
+struct Pending {
+    src: Arc<Source>,
+    /// What was encoded, when that is not the source itself (resized or a region).
+    reference: Option<Image>,
+    decoded: Image,
+}
+
+/// Part of the source image, in its pixels: x, y, width, height.
+pub type Region = [u32; 4];
 
 enum Job {
     Open(u64, PathBuf),
-    Encode(u64, Arc<Source>, codec::Settings, Resize),
+    Encode(u64, Arc<Source>, codec::Settings, Resize, Option<Region>),
+    /// Scores an earlier result: its file, and the settings it was made with.
+    Score(u64, Arc<Source>, Vec<u8>, codec::Settings, Resize),
 }
 
 #[derive(Default)]
@@ -64,15 +90,37 @@ impl Worker {
         std::thread::spawn(move || {
             loop {
                 let (job, cancel) = next_job(&thread_shared);
-                let event = run(job, limit, &cancel);
+                let (event, pending) = run(job, limit, &cancel);
                 // A stopped job only produces a meaningless error.
                 if cancel.load(Ordering::Relaxed) {
                     continue;
                 }
+                let id = match &event {
+                    Event::Encoded(id, _) => *id,
+                    _ => 0,
+                };
                 if tx.send(event).is_err() {
                     return;
                 }
                 ctx.request_repaint();
+                // The score takes a while on large images: shown when ready, on its own
+                // thread so the next encode can start meanwhile. Skipped once outdated.
+                if let Some(p) = pending {
+                    let (tx, ctx) = (tx.clone(), ctx.clone());
+                    std::thread::spawn(move || {
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let started = Instant::now();
+                        let reference = p.reference.as_ref().unwrap_or(&p.src.image);
+                        let work = AssertUnwindSafe(|| ssimulacra2(reference, &p.decoded).ok());
+                        let score = catch_unwind(work).ok().flatten();
+                        if !cancel.load(Ordering::Relaxed) {
+                            let _ = tx.send(Event::Scored(id, score, started.elapsed()));
+                            ctx.request_repaint();
+                        }
+                    });
+                }
             }
         });
         Self { shared, events }
@@ -89,8 +137,21 @@ impl Worker {
         self.replace(Some(Job::Open(id, path)));
     }
 
-    pub fn encode(&self, id: u64, src: Arc<Source>, s: codec::Settings, r: Resize) {
-        self.replace(Some(Job::Encode(id, src, s, r)));
+    /// `region`: encode only this part, for a quick look at large images.
+    pub fn encode(
+        &self,
+        id: u64,
+        src: Arc<Source>,
+        s: codec::Settings,
+        r: Resize,
+        region: Option<Region>,
+    ) {
+        self.replace(Some(Job::Encode(id, src, s, r, region)));
+    }
+
+    /// Computes the score of result `id` from its file.
+    pub fn score(&self, id: u64, src: Arc<Source>, bytes: Vec<u8>, s: codec::Settings, r: Resize) {
+        self.replace(Some(Job::Score(id, src, bytes, s, r)));
     }
 
     pub fn cancel(&self) {
@@ -118,17 +179,34 @@ fn crashed() -> String {
     "internal error while processing this image".into()
 }
 
-fn run(job: Job, limit: u32, cancel: &Cancel) -> Event {
+fn run(job: Job, limit: u32, cancel: &Cancel) -> (Event, Option<Pending>) {
     match job {
         Job::Open(id, path) => {
             let work = AssertUnwindSafe(|| pixels::open(&path, limit, cancel));
             let r = catch_unwind(work).unwrap_or_else(|_| Err(crashed()));
-            Event::Opened(id, r.map(Arc::new))
+            (Event::Opened(id, r.map(Arc::new)), None)
         }
-        Job::Encode(id, src, s, r) => {
-            let work = AssertUnwindSafe(|| encode(&src, &s, &r, limit, cancel));
-            let r = catch_unwind(work).unwrap_or_else(|_| Err(crashed()));
-            Event::Encoded(id, r)
+        Job::Score(id, src, bytes, s, r) => {
+            let started = Instant::now();
+            let work = AssertUnwindSafe(|| -> Result<f64, String> {
+                let resized = match r.target(src.image.width, src.image.height) {
+                    Some((w, h)) => Some(pixels::resize(&src.image, w, h, r.filter)?),
+                    None => None,
+                };
+                let reference = resized.as_ref().unwrap_or(&src.image);
+                let icc = src.image.icc.as_deref();
+                let decoded = codec::decode(&bytes, s.format, icc, s.threads, cancel)?;
+                ssimulacra2(reference, &decoded)
+            });
+            let score = catch_unwind(work).ok().and_then(Result::ok);
+            (Event::Scored(id, score, started.elapsed()), None)
+        }
+        Job::Encode(id, src, s, r, region) => {
+            let work = AssertUnwindSafe(|| encode(&src, &s, &r, region, limit, cancel));
+            match catch_unwind(work).unwrap_or_else(|_| Err(crashed())) {
+                Ok((e, pending)) => (Event::Encoded(id, Ok(e)), pending),
+                Err(e) => (Event::Encoded(id, Err(e)), None),
+            }
         }
     }
 }
@@ -141,23 +219,51 @@ struct Try {
     decoded: Option<Image>,
     decode_time: Duration,
     score: Option<f64>,
+    score_time: Duration,
 }
 
 fn encode(
-    src: &Source,
+    src: &Arc<Source>,
     s: &codec::Settings,
     r: &Resize,
+    region: Option<Region>,
     limit: u32,
     cancel: &Cancel,
-) -> Result<Encoded, String> {
+) -> Result<(Encoded, Option<Pending>), String> {
     let start = Instant::now();
     let resized = match r.target(src.image.width, src.image.height) {
         Some((w, h)) => Some(pixels::resize(&src.image, w, h, r.filter)?),
         None => None,
     };
-    let image = resized.as_ref().unwrap_or(&src.image);
-    // Recompression needs the original JPEG data, so not after resizing.
-    let jpeg = src.jpeg.as_deref().filter(|_| resized.is_none());
+    let whole = resized.as_ref().unwrap_or(&src.image);
+    let (width, height) = (whole.width, whole.height);
+    // The region, moved onto the resized image's pixels.
+    let crop = region.map(|[x, y, w, h]| {
+        let fx = width as f64 / src.image.width as f64;
+        let fy = height as f64 / src.image.height as f64;
+        let x0 = ((x as f64 * fx).floor() as u32).min(width - 1);
+        let y0 = ((y as f64 * fy).floor() as u32).min(height - 1);
+        let x1 = (((x + w) as f64 * fx).ceil() as u32).clamp(x0 + 1, width);
+        let y1 = (((y + h) as f64 * fy).ceil() as u32).clamp(y0 + 1, height);
+        [x0, y0, x1 - x0, y1 - y0]
+    });
+    let cropped = crop.map(|[x, y, w, h]| whole.crop(x, y, w, h));
+    let image = cropped.as_ref().or(resized.as_ref()).unwrap_or(&src.image);
+    let fraction = (image.width as f64 * image.height as f64) / (width as f64 * height as f64);
+    let region = crop.map(|[x, y, w, h]| {
+        let (fw, fh) = (width as f32, height as f32);
+        [
+            x as f32 / fw,
+            y as f32 / fh,
+            (x + w) as f32 / fw,
+            (y + h) as f32 / fh,
+        ]
+    });
+    // Recompression needs the original JPEG data, so not after resizing or cropping.
+    let jpeg = src
+        .jpeg
+        .as_deref()
+        .filter(|_| resized.is_none() && cropped.is_none());
     let icc = src.image.icc.as_deref();
 
     let run = |q: Option<f32>, with_score: bool| -> Result<Try, String> {
@@ -170,8 +276,9 @@ fn encode(
             let started = Instant::now();
             let d = codec::decode(&bytes, s.format, icc, s.threads, cancel)?;
             let decode_time = started.elapsed();
+            let started = Instant::now();
             let score = ssimulacra2(image, &d)?;
-            (Some(d), decode_time, Some(score))
+            (Some(d), decode_time, Some((score, started.elapsed())))
         } else {
             (None, Duration::ZERO, None)
         };
@@ -181,14 +288,16 @@ fn encode(
             verified,
             decoded,
             decode_time,
-            score,
+            score: score.map(|s| s.0),
+            score_time: score.map_or(Duration::ZERO, |s| s.1),
         })
     };
 
     let knob = s.quality_knob(jpeg);
     let (best, tries, missed) = match (s.target, knob) {
         (Target::Size(kb), Some(k)) => {
-            let goal = (kb.max(0.1) * 1000.0) as f64;
+            // For a region, its share of the size.
+            let goal = (kb.max(0.1) * 1000.0) as f64 * fraction;
             search(k, true, goal, |q| {
                 let t = run(Some(q), false)?;
                 Ok((t.bytes.len() as f64, t))
@@ -210,26 +319,38 @@ fn encode(
             (d, started.elapsed())
         }
     };
-    let score = match best.score {
-        Some(v) => Some(v),
-        None if s.measure => ssimulacra2(image, &decoded).ok(),
-        None => None,
-    };
+    let started = Instant::now();
+    let preview = decoded.preview(limit);
+    let preview_time = started.elapsed();
     let searched = !matches!(s.target, Target::Off) && knob.is_some();
-    Ok(Encoded {
-        preview: decoded.preview(limit),
+    let (score, score_time) = (best.score, best.score_time);
+    let scoring = score.is_none() && s.measure;
+    let pending = scoring.then(|| Pending {
+        src: src.clone(),
+        reference: cropped.or(resized),
+        decoded,
+    });
+    let encoded = Encoded {
+        preview,
         bytes: best.bytes,
         time,
         decode_time,
-        width: image.width,
-        height: image.height,
+        score_time,
+        preview_time,
+        total: start.elapsed(),
+        width,
+        height,
         format: s.format,
         verified: best.verified,
         score,
+        scoring,
+        region,
+        fraction,
         found_quality: searched.then_some(best.quality),
         tries,
         missed,
-    })
+    };
+    Ok((encoded, pending))
 }
 
 /// Finds the quality that meets a goal, with as few encodes as possible.

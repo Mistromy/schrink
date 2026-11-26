@@ -172,6 +172,23 @@ struct Section<'a> {
 
 /// libjxl's own runner, except that it skips the remaining work and reports an error
 /// once cancelled. libjxl then unwinds normally and returns that error.
+unsafe extern "C" {
+    fn JxlEncoderVersion() -> u32;
+}
+
+/// Loads libjxl and its helpers, which are otherwise loaded on first use.
+pub fn warm_up() {
+    // SAFETY: these take no arguments and only return or create values.
+    unsafe {
+        JxlEncoderVersion();
+        JxlGetDefaultCms();
+        let runner = JxlThreadParallelRunnerCreate(ptr::null(), 1);
+        if !runner.is_null() {
+            JxlThreadParallelRunnerDestroy(runner);
+        }
+    }
+}
+
 unsafe extern "C" fn run_cancellable(
     runner: *mut c_void,
     jxl: *mut c_void,

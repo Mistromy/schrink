@@ -194,7 +194,16 @@ struct Options {
     extra: *const c_char,
 }
 
+/// Loads libavif and the AV1 encoders and decoder, which are otherwise loaded on first use.
+pub fn warm_up() {
+    // SAFETY: takes nothing, returns a static string.
+    unsafe {
+        avifVersion();
+    }
+}
+
 unsafe extern "C" {
+    fn avifVersion() -> *const std::ffi::c_char;
     fn shim_avif_encode(
         pixels: *const u8,
         width: c_int,

@@ -24,6 +24,11 @@ pub struct Viewer {
     /// True pixel sizes: original, left side, right side.
     full: Vec2,
     sides: [Vec2; 2],
+    /// The part of the image each side's texture covers, as fractions (x0, y0, x1, y1).
+    /// Outside it, that side shows the original.
+    regions: [[f32; 4]; 2],
+    /// The part of the image on screen, as fractions, after the last frame.
+    visible: Option<[f32; 4]>,
     pub mode: Mode,
     pub gain: f32,
     /// Split into top and bottom instead of left and right.
@@ -51,7 +56,12 @@ struct Gpu {
     bind: Option<wgpu::BindGroup>,
 }
 
-const PARAM_COUNT: usize = 16;
+const PARAM_COUNT: usize = 24;
+const WHOLE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+/// An encoded result for one side: its pixels, its true size, and the part of the image
+/// it covers when only a region was encoded.
+pub type Shown<'a> = (&'a Preview, u32, u32, Option<[f32; 4]>);
 
 impl Viewer {
     pub fn new(rs: RenderState) -> Self {
@@ -62,6 +72,8 @@ impl Viewer {
             size: None,
             full: Vec2::splat(1.0),
             sides: [Vec2::splat(1.0); 2],
+            regions: [WHOLE; 2],
+            visible: None,
             mode: Mode::Split,
             gain: 8.0,
             vertical: false,
@@ -85,6 +97,8 @@ impl Viewer {
         self.size = Some(vec2(p.width as f32, p.height as f32));
         self.full = vec2(width as f32, height as f32);
         self.sides = [self.full; 2];
+        self.regions = [WHOLE; 2];
+        self.visible = None;
         self.fit = true;
         self.bind(|g| {
             g.a = Some(view.clone());
@@ -94,21 +108,37 @@ impl Viewer {
     }
 
     /// A result with its true pixel size; None shows the original on that side.
-    pub fn set_left(&mut self, result: Option<(&Preview, u32, u32)>) {
-        self.sides[0] = result.map_or(self.full, |(_, w, h)| vec2(w as f32, h as f32));
-        let view = result.map(|(p, _, _)| self.upload(p));
-        self.bind(|g| g.a = view.or_else(|| g.original.clone()));
+    pub fn set_left(&mut self, result: Option<Shown>) {
+        self.set_side(0, result);
     }
 
-    pub fn set_right(&mut self, result: Option<(&Preview, u32, u32)>) {
-        self.sides[1] = result.map_or(self.full, |(_, w, h)| vec2(w as f32, h as f32));
-        let view = result.map(|(p, _, _)| self.upload(p));
-        self.bind(|g| g.b = view.or_else(|| g.original.clone()));
+    pub fn set_right(&mut self, result: Option<Shown>) {
+        self.set_side(1, result);
+    }
+
+    fn set_side(&mut self, side: usize, result: Option<Shown>) {
+        self.sides[side] = result.map_or(self.full, |(_, w, h, _)| vec2(w as f32, h as f32));
+        self.regions[side] = result.and_then(|r| r.3).unwrap_or(WHOLE);
+        let view = result.map(|(p, _, _, _)| self.upload(p));
+        self.bind(|g| {
+            let view = view.or_else(|| g.original.clone());
+            if side == 0 {
+                g.a = view;
+            } else {
+                g.b = view;
+            }
+        });
+    }
+
+    /// The part of the image on screen, as fractions (x0, y0, x1, y1).
+    pub fn visible(&self) -> Option<[f32; 4]> {
+        self.visible
     }
 
     /// Back to the empty "drop an image" state.
     pub fn clear(&mut self) {
         self.size = None;
+        self.visible = None;
         self.bind(|g| {
             g.a = None;
             g.b = None;
@@ -139,28 +169,36 @@ impl Viewer {
         let texture = self.rs.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("image"),
             size,
-            mip_level_count: 1,
+            mip_level_count: 1 + p.mips.len() as u32,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        self.rs.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &p.rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(p.width * 4),
-                rows_per_image: Some(p.height),
-            },
-            size,
-        );
+        let levels = std::iter::once((p.width, p.height, &p.rgba))
+            .chain(p.mips.iter().map(|(w, h, d)| (*w, *h, d)));
+        for (level, (width, height, data)) in levels.enumerate() {
+            self.rs.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         texture.create_view(&wgpu::TextureViewDescriptor::default())
     }
 
@@ -170,7 +208,7 @@ impl Viewer {
             return;
         };
         change(g);
-        let (Some(a), Some(b)) = (&g.a, &g.b) else {
+        let (Some(a), Some(b), Some(o)) = (&g.a, &g.b, &g.original) else {
             return;
         };
         let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
@@ -185,6 +223,7 @@ impl Viewer {
                     entry(1, wgpu::BindingResource::TextureView(a)),
                     entry(2, wgpu::BindingResource::TextureView(b)),
                     entry(3, wgpu::BindingResource::Sampler(&g.sampler)),
+                    entry(4, wgpu::BindingResource::TextureView(o)),
                 ],
             });
         g.bind = Some(bind);
@@ -231,6 +270,13 @@ impl Viewer {
         // The split line stays on the visible part of the image, so it cannot get lost.
         let axis = usize::from(self.vertical);
         let image = Rect::from_min_size(rect.min + self.offset, size * self.scale).intersect(rect);
+        let whole = size * self.scale;
+        self.visible = Some([
+            ((-self.offset.x) / whole.x).clamp(0.0, 1.0),
+            ((-self.offset.y) / whole.y).clamp(0.0, 1.0),
+            ((rect.width() - self.offset.x) / whole.x).clamp(0.0, 1.0),
+            ((rect.height() - self.offset.y) / whole.y).clamp(0.0, 1.0),
+        ]);
         let lo = image.min[axis] + 2.0;
         let hi = (image.max[axis] - 2.0).max(lo);
         let split_at = (rect.min[axis] + self.split * rect.size()[axis]).clamp(lo, hi);
@@ -291,6 +337,14 @@ impl Viewer {
             0.0,
             0.0,
             0.0,
+            self.regions[0][0],
+            self.regions[0][1],
+            self.regions[0][2],
+            self.regions[0][3],
+            self.regions[1][0],
+            self.regions[1][1],
+            self.regions[1][2],
+            self.regions[1][3],
         ];
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
             rect,
@@ -486,6 +540,7 @@ impl Gpu {
                 entry(1, texture),
                 entry(2, texture),
                 entry(3, filtering),
+                entry(4, texture),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -518,6 +573,7 @@ impl Gpu {
             label: Some("compare"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let params = device.create_buffer(&wgpu::BufferDescriptor {

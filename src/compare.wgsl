@@ -12,12 +12,15 @@ struct Params {
     pad0: f32,
     pad1: f32,
     pad2: f32,
+    region_a: vec4<f32>, // part of the image each texture covers, as fractions (x0, y0, x1, y1)
+    region_b: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var tex_a: texture_2d<f32>;
 @group(0) @binding(2) var tex_b: texture_2d<f32>;
 @group(0) @binding(3) var samp: sampler;
+@group(0) @binding(4) var tex_o: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -34,23 +37,26 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
 }
 
 // Each texture is sampled on its own pixel grid, so a resized result shows its own
-// pixels when enlarged instead of a blurry stretch. 4x4 averaged when shrunk.
-fn fetch(t: texture_2d<f32>, px: vec2<f32>, shrink: f32) -> vec4<f32> {
+// pixels when enlarged instead of a blurry stretch. When shrunk, the GPU reads the
+// halved copy (mip level) that matches, which is cheap even for huge images.
+fn fetch(t: texture_2d<f32>, px: vec2<f32>, shrink: f32, region: vec4<f32>) -> vec4<f32> {
     let dims = vec2<f32>(textureDimensions(t));
-    let ratio = dims / p.image;
-    let tp = px * ratio;
+    let origin = region.xy * p.image;
+    let ratio = dims / ((region.zw - region.xy) * p.image);
+    let tp = (px - origin) * ratio;
     let s = shrink * ratio.x;
     if (s <= 1.0) {
         return textureSampleLevel(t, samp, (floor(tp) + 0.5) / dims, 0.0);
     }
-    var sum = vec4<f32>(0.0);
-    for (var y = 0; y < 4; y++) {
-        for (var x = 0; x < 4; x++) {
-            let o = (vec2<f32>(f32(x), f32(y)) - 1.5) * 0.25 * s;
-            sum += textureSampleLevel(t, samp, (tp + o) / dims, 0.0);
-        }
+    return textureSampleLevel(t, samp, tp / dims, log2(s));
+}
+
+// A side whose texture covers only a region shows the original around it.
+fn side(t: texture_2d<f32>, px: vec2<f32>, shrink: f32, region: vec4<f32>) -> vec4<f32> {
+    if (any(px < region.xy * p.image) || any(px >= region.zw * p.image)) {
+        return fetch(tex_o, px, shrink, vec4<f32>(0.0, 0.0, 1.0, 1.0));
     }
-    return sum / 16.0;
+    return fetch(t, px, shrink, region);
 }
 
 @fragment
@@ -61,8 +67,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.08, 0.08, 0.08, 1.0);
     }
     let shrink = 1.0 / (p.scale * p.ppp);
-    let a4 = fetch(tex_a, px, shrink);
-    let b4 = fetch(tex_b, px, shrink);
+    let a4 = side(tex_a, px, shrink, p.region_a);
+    let b4 = side(tex_b, px, shrink, p.region_b);
     let cell = floor(pt / 8.0);
     let check = vec3<f32>(select(0.35, 0.5, (cell.x + cell.y) % 2.0 == 0.0));
     let a = mix(check, a4.rgb, a4.a);

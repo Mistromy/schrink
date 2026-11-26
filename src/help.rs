@@ -1,9 +1,14 @@
 //! Help that opens beside the settings panel after resting on a setting's name, so it never
 //! covers the settings. While it is open, the mouse wheel scrolls it from where you are.
 use eframe::egui::{
-    self, Align2, Area, Frame, Id, Order, Pos2, Rect, Response, ScrollArea, pos2,
-    scroll_area::ScrollSource,
+    self, Align2, Area, Frame, Id, Order, Pos2, Rect, Response, ScrollArea, TextStyle,
+    TextWrapMode, WidgetText, pos2,
+    scroll_area::{ScrollBarVisibility, ScrollSource},
+    style::ScrollStyle,
 };
+
+/// Width of the help text.
+const WIDTH: f32 = 300.0;
 
 /// Set from the Settings window.
 #[derive(Clone, Copy)]
@@ -103,7 +108,8 @@ pub fn attach(resp: &Response, text: &str) {
     let wheel = ctx.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
     state.scroll = (state.scroll - wheel).clamp(0.0, state.max_scroll);
 
-    let max_height = ctx.content_rect().height() - 40.0;
+    // Window height less margins and the popup's frame.
+    let max_height = ctx.content_rect().height() - 60.0;
     let pivot = if state.right {
         Align2::RIGHT_TOP
     } else {
@@ -118,12 +124,38 @@ pub fn attach(resp: &Response, text: &str) {
         .show(ctx, |ui| {
             Frame::popup(ui.style())
                 .show(ui, |ui| {
-                    ui.set_width(300.0);
+                    ui.set_width(WIDTH);
+                    // The whole text when it fits in the window, otherwise as much as fits
+                    // with a solid scroll bar. Sized here, as the popup's own space is
+                    // only as tall as it was the frame before.
+                    let layout = |width: f32| {
+                        WidgetText::from(text).into_galley(
+                            ui,
+                            Some(TextWrapMode::Wrap),
+                            width,
+                            TextStyle::Body,
+                        )
+                    };
+                    let mut galley = layout(WIDTH);
+                    let more = galley.size().y > max_height;
+                    if more {
+                        // Room for the scroll bar.
+                        galley = layout(WIDTH - 14.0);
+                    }
+                    let height = galley.size().y.min(max_height);
+                    ui.spacing_mut().scroll = ScrollStyle::solid();
+                    let bar = if more {
+                        ScrollBarVisibility::AlwaysVisible
+                    } else {
+                        ScrollBarVisibility::AlwaysHidden
+                    };
                     let out = ScrollArea::vertical()
-                        .max_height(max_height)
+                        .min_scrolled_height(height)
+                        .max_height(height)
+                        .scroll_bar_visibility(bar)
                         .vertical_scroll_offset(state.scroll)
                         .scroll_source(ScrollSource::NONE)
-                        .show(ui, |ui| ui.label(text));
+                        .show(ui, |ui| ui.label(galley));
                     (out.content_size.y - out.inner_rect.height()).max(0.0)
                 })
                 .inner
@@ -156,9 +188,7 @@ Best for screenshots, drawings, pixel art and files you will edit again. For pho
 typically several times larger than a high-quality lossy file.
 
 For JPEG input, prefer \"Recompress JPEG losslessly\": lossless pixels would faithfully keep all \
-the JPEG's artifacts and still be larger than the JPEG.
-
-Same as setting quality to 100.";
+the JPEG's artifacts and still be larger than the JPEG.";
 
 pub const QUALITY: &str = "\
 How much detail to keep. Higher gives a larger file. The scale is meant to feel like JPEG quality.
@@ -622,9 +652,9 @@ pub const JPEGLI_PROGRESSIVE: &str = "\
 loading. jpegli's default is 2.";
 
 pub const TARGET: &str = "Quality: you set the quality yourself.
-Target size: the highest quality whose file fits in this many kB. For upload limits and page budgets.
-Target score: the smallest file whose SSIMULACRA2 score reaches this value. For the same visual quality across different images.
+Size: the highest quality whose file fits in this many kB. For upload limits and page budgets.
+Score: the smallest file whose SSIMULACRA2 score reaches this value. For the same visual quality across different images.
 
-The targets only move the quality setting; everything else stays as you set it. The quality they settle on shows in grey brackets after the mode, and switching back to Quality keeps it.
+The targets only move the quality setting; everything else stays as you set it. The quality they settle on shows under the slider, and switching back to Quality keeps it.
 
 A target encodes several times, adjusting the quality from the previous results, and usually settles in 3 to 6 encodes, so it takes that many times longer than one encode. Cancel works as usual.";

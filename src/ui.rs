@@ -1,12 +1,13 @@
 //! Window contents: the settings for each side, size readouts, undo.
 //! Lines never appear or vanish on their own: only your own clicks change the layout.
 use crate::{
-    codec::{self, Target},
+    codec::{self, Target, avif, jxl},
+    config::{self, Startup, Stored},
     controls::{Last, format_ui, gated, resize_ui},
     help,
     pixels::{Resize, Source},
-    viewer::Viewer,
-    worker::{Encoded, Event, Worker},
+    viewer::{Shown, Viewer},
+    worker::{Encoded, Event, Region, Worker},
 };
 use eframe::egui::{
     self, Align, Button, Color32, Key, KeyboardShortcut, Label, Layout, Modifiers, RichText,
@@ -24,14 +25,101 @@ const DEBOUNCE: Duration = Duration::from_millis(150);
 const HISTORY: usize = 200;
 const GREEN: Color32 = Color32::from_rgb(90, 200, 110);
 const RED: Color32 = Color32::from_rgb(235, 95, 85);
+const ORANGE: Color32 = Color32::from_rgb(230, 160, 60);
+/// Above this, only the part on screen is encoded until you save or ask for all of it.
+const LARGE_MP: f64 = 16.0;
+/// At most this much of a large image is encoded for a preview.
+const PREVIEW_MP: f64 = 3.0;
 
-/// The ⚙ Settings window.
+fn megapixels(src: &Source) -> f64 {
+    src.image.width as f64 * src.image.height as f64 / 1e6
+}
+
+fn is_large(src: &Source) -> bool {
+    megapixels(src) > LARGE_MP
+}
+
+/// For a preview of a large image: the part on screen, shrunk around its centre to
+/// PREVIEW_MP at most, as fractions (x0, y0, x1, y1). Then the region to encode: a bit
+/// larger, so small moves need no new encode, on a 16-pixel grid like the codecs' blocks,
+/// in pixels and as fractions.
+fn preview_region(visible: [f32; 4], src: &Source) -> ([f32; 4], Region, [f32; 4]) {
+    let (w, h) = (src.image.width as f64, src.image.height as f64);
+    let v = visible.map(|f| (f as f64).clamp(0.0, 1.0));
+    let (vw, vh) = ((v[2] - v[0]).max(1e-6), (v[3] - v[1]).max(1e-6));
+    let mp = vw * w * vh * h / 1e6;
+    let k = if mp > PREVIEW_MP {
+        (PREVIEW_MP / mp).sqrt()
+    } else {
+        1.0
+    };
+    let (cx, cy) = ((v[0] + v[2]) / 2.0, (v[1] + v[3]) / 2.0);
+    let (hw, hh) = (vw * k / 2.0, vh * k / 2.0);
+    let want = [cx - hw, cy - hh, cx + hw, cy + hh].map(|f| f.clamp(0.0, 1.0));
+    let (mx, my) = (hw * 0.2, hh * 0.2);
+    let down = |f: f64, size: f64| ((f.clamp(0.0, 1.0) * size / 16.0).floor() * 16.0) as u32;
+    let up = |f: f64, size: f64| ((f.clamp(0.0, 1.0) * size / 16.0).ceil() * 16.0).min(size) as u32;
+    let x0 = down(want[0] - mx, w).min(w as u32 - 1);
+    let y0 = down(want[1] - my, h).min(h as u32 - 1);
+    let x1 = up(want[2] + mx, w).max(x0 + 1);
+    let y1 = up(want[3] + my, h).max(y0 + 1);
+    let covers = [x0 as f64 / w, y0 as f64 / h, x1 as f64 / w, y1 as f64 / h];
+    (
+        want.map(|f| f as f32),
+        [x0, y0, x1 - x0, y1 - y0],
+        covers.map(|f| f as f32),
+    )
+}
+
+fn contains(outer: [f32; 4], inner: [f32; 4]) -> bool {
+    let e = 1e-4;
+    inner[0] >= outer[0] - e
+        && inner[1] >= outer[1] - e
+        && inner[2] <= outer[2] + e
+        && inner[3] <= outer[3] + e
+}
+
+/// Things the top section asks for, done after drawing it.
+#[derive(Clone, Copy)]
+enum Action {
+    Cancel,
+    /// Compute the score of the shown result.
+    Score,
+    /// Encode the whole image instead of the part on screen.
+    Whole,
+    Save(Destination),
+}
+
+/// The ⚙ Settings window, kept between runs.
+#[derive(Clone, Copy)]
 struct Prefs {
     /// Settings that do not apply are greyed out instead of hidden.
     show_unavailable: bool,
     help: help::Config,
     /// Compute the SSIMULACRA2 score after each encode.
     measure: bool,
+}
+
+impl Prefs {
+    fn load(stored: &Stored) -> Self {
+        let d = help::Config::default();
+        Self {
+            show_unavailable: stored.get("show_unavailable").unwrap_or(true),
+            help: help::Config {
+                enabled: stored.get("help").unwrap_or(d.enabled),
+                delay: stored.get("help_delay").unwrap_or(d.delay),
+                panel_width: PANEL_WIDTH,
+            },
+            measure: stored.get("score").unwrap_or(true),
+        }
+    }
+
+    fn save(&self, stored: &mut Stored) {
+        stored.set("show_unavailable", self.show_unavailable);
+        stored.set("help", self.help.enabled);
+        stored.set("help_delay", self.help.delay);
+        stored.set("score", self.measure);
+    }
 }
 
 type Config = (codec::Settings, Resize);
@@ -50,6 +138,13 @@ fn key((settings, resize): &Config, src: Option<&Source>) -> Config {
     (settings.effective(jpeg_444), resize)
 }
 
+/// The settings apart from target and quality: a size floor found for these still holds.
+fn floor_key(c: &Config, src: Option<&Source>) -> Config {
+    let mut s = c.0.with_quality(0.0);
+    s.target = Target::Off;
+    key(&(s, c.1.clone()), src)
+}
+
 /// One encoded side of the comparison.
 struct Side {
     worker: Worker,
@@ -64,14 +159,24 @@ struct Side {
     cancelled: bool,
     started: Instant,
     changed_at: Option<Instant>,
-    /// File name of the last save of the current result.
-    saved: Option<String>,
+    /// Where the current result was last saved, and the file name.
+    saved: Option<(Destination, String)>,
     /// The settings as last looked at, to notice changes.
     seen: Config,
     /// The settings of the running or shown encode.
     sent: Option<Config>,
     /// After a target search: the same encode as a fixed quality.
     found: Option<Config>,
+    /// Job id of the shown result, to match its score when that arrives.
+    result_id: u64,
+    /// For a large image: encode all of it, not only the part on screen.
+    full: bool,
+    /// The part of the image the running or shown encode covers, as fractions; None for all.
+    region: Option<[f32; 4]>,
+    /// Save once the whole image is encoded.
+    save_after: Option<Destination>,
+    /// The smallest size the settings reach (kB), found by a size target that was too low.
+    floor: Option<(Config, f32)>,
 }
 
 impl Side {
@@ -91,6 +196,11 @@ impl Side {
             seen: (codec::Settings::default(), Resize::default()),
             sent: None,
             found: None,
+            result_id: 0,
+            full: false,
+            region: None,
+            save_after: None,
+            floor: None,
         }
     }
 
@@ -98,7 +208,8 @@ impl Side {
         (self.settings.clone(), self.resize.clone())
     }
 
-    fn encode(&mut self, id: u64, src: &Arc<Source>) {
+    /// `region`: only this part, in pixels and as fractions.
+    fn encode(&mut self, id: u64, src: &Arc<Source>, region: Option<(Region, [f32; 4])>) {
         self.job = id;
         self.busy = true;
         self.cancelled = false;
@@ -108,8 +219,10 @@ impl Side {
         self.saved = None;
         self.sent = Some(self.config());
         self.found = None;
+        self.region = region.map(|r| r.1);
         let (s, r) = self.config();
-        self.worker.encode(id, src.clone(), s, r);
+        self.worker
+            .encode(id, src.clone(), s, r, region.map(|r| r.0));
     }
 
     /// Stops the running encode but keeps showing the last result.
@@ -141,22 +254,25 @@ impl Side {
         let new = key(&now, src);
         self.seen = now;
         let same = |c: &Option<Config>| c.as_ref().is_some_and(|c| key(c, src) == new);
-        self.changed_at = if same(&self.sent) || same(&self.found) {
-            None
+        if same(&self.sent) || same(&self.found) {
+            self.changed_at = None;
         } else {
-            Some(Instant::now())
-        };
+            self.changed_at = Some(Instant::now());
+            // New settings are previewed again first on a large image.
+            self.full = false;
+            self.save_after = None;
+        }
     }
 
     /// True when this event belonged to this side and was taken.
-    fn take(&mut self, id: u64, r: Result<Encoded, String>) -> bool {
+    fn take(&mut self, id: u64, r: Result<Encoded, String>, src: Option<&Source>) -> bool {
         if id != self.job {
             return false;
         }
         self.job = 0;
         self.busy = false;
         match r {
-            Ok(e) => {
+            Ok(mut e) => {
                 if let Some(q) = e.found_quality.filter(|_| !e.missed) {
                     self.found = self.sent.as_ref().map(|(s, r)| {
                         let mut s = s.with_quality(q);
@@ -164,21 +280,45 @@ impl Side {
                         (s, r.clone())
                     });
                 }
+                // A size target below what these settings can reach: this result is the
+                // smallest they make, so the target and the slider's bottom move to it.
+                if e.missed
+                    && let Some(sent) = &mut self.sent
+                    && let Target::Size(_) = sent.0.target
+                    && sent.0 == self.settings
+                {
+                    let kb = (e.bytes.len() as f64 / e.fraction / 100.0).ceil() as f32 / 10.0;
+                    sent.0.target = Target::Size(kb);
+                    self.settings.target = Target::Size(kb);
+                    self.floor = Some((floor_key(sent, src), kb));
+                    e.missed = false;
+                }
                 self.result = Some(e);
+                self.result_id = id;
             }
             Err(e) => {
                 self.result = None;
                 self.error = Some(e);
+                self.save_after = None;
             }
         }
         true
     }
 
+    /// The score of the shown result, which arrives after it.
+    fn scored(&mut self, id: u64, score: Option<f64>, time: Duration) {
+        if let Some(r) = self.result.as_mut().filter(|_| id == self.result_id) {
+            r.score = score;
+            r.score_time = time;
+            r.scoring = false;
+        }
+    }
+
     /// The result's preview with its true pixel size, for the viewer.
-    fn shown(&self) -> Option<(&crate::pixels::Preview, u32, u32)> {
+    fn shown(&self) -> Option<Shown<'_>> {
         self.result
             .as_ref()
-            .map(|r| (&r.preview, r.width, r.height))
+            .map(|r| (&r.preview, r.width, r.height, r.region))
     }
 
     /// The result matches the settings and can be saved.
@@ -187,12 +327,18 @@ impl Side {
     }
 
     /// What the last encode found, for the mode line.
-    fn last(&self) -> Last {
-        self.result.as_ref().map_or(Last::default(), |r| Last {
-            quality: r.found_quality,
-            kb: Some(r.bytes.len() as f32 / 1000.0),
-            score: r.score.map(|s| s as f32),
-        })
+    fn last(&self, src: Option<&Source>) -> Last {
+        let r = self.result.as_ref();
+        let floor = self.floor.as_ref();
+        let floor = floor.filter(|(k, _)| *k == floor_key(&self.config(), src));
+        Last {
+            quality: r.and_then(|r| r.found_quality),
+            kb: r.map(|r| (r.bytes.len() as f64 / r.fraction / 1000.0) as f32),
+            score: r.and_then(|r| r.score).map(|s| s as f32),
+            original_kb: src.map(|s| s.file_size as f32 / 1000.0),
+            floor_kb: floor.map(|f| f.1),
+            missed: r.is_some_and(|r| r.missed),
+        }
     }
 
     /// What this side shows, for the label on the image.
@@ -243,15 +389,30 @@ pub struct App {
     prefs: Prefs,
     prefs_open: bool,
     history: History,
+    /// Kept between runs.
+    stored: Stored,
+    startup: Startup,
+    created: Instant,
+    first_frame: bool,
+    /// Graphics card and API in use.
+    gpu: String,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, String> {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        mut stored: Stored,
+        startup: Startup,
+    ) -> Result<Self, String> {
         let rs = cc
             .wgpu_render_state
             .clone()
             .ok_or_else(|| "no GPU renderer available".to_owned())?;
         let limit = Viewer::texture_limit(&rs);
+        let info = rs.adapter.get_info();
+        let backend = info.backend.to_str();
+        stored.set("backend", backend);
+        let gpu = format!("{} ({backend})", info.name);
         let left = Side::new(&cc.egui_ctx, limit);
         let right = Side::new(&cc.egui_ctx, limit);
         let committed = Snapshot {
@@ -269,20 +430,18 @@ impl App {
             open_job: 0,
             open_error: None,
             last_id: 0,
-            prefs: Prefs {
-                show_unavailable: true,
-                help: help::Config {
-                    panel_width: PANEL_WIDTH,
-                    ..help::Config::default()
-                },
-                measure: true,
-            },
+            prefs: Prefs::load(&stored),
             prefs_open: false,
             history: History {
                 undo: Vec::new(),
                 redo: Vec::new(),
                 committed,
             },
+            stored,
+            startup,
+            created: Instant::now(),
+            first_frame: true,
+            gpu,
         };
         // A file dropped onto the exe arrives as an argument.
         if let Some(path) = std::env::args_os().nth(1) {
@@ -316,19 +475,109 @@ impl App {
         }
     }
 
-    fn encode_right(&mut self) {
-        let id = self.next_id();
-        self.right.settings.measure = self.prefs.measure;
-        if let Some(src) = &self.source {
-            self.right.encode(id, src);
+    /// The region to encode for a side, when it previews a large image.
+    fn region_for(&self, left: bool) -> Option<([f32; 4], Region, [f32; 4])> {
+        let src = self.source.as_deref()?;
+        let side = if left { &self.left } else { &self.right };
+        let jpeg = src.jpeg.as_deref().filter(|_| !side.resizes(src));
+        // JPEG recompression needs the whole file; it is quick anyway.
+        if !is_large(src) || side.full || side.settings.recompresses(jpeg) {
+            return None;
         }
+        let visible = self.viewer.visible().unwrap_or([0.0, 0.0, 1.0, 1.0]);
+        Some(preview_region(visible, src))
+    }
+
+    fn encode_side(&mut self, left: bool) {
+        let id = self.next_id();
+        let Some(src) = self.source.clone() else {
+            return;
+        };
+        let region = self.region_for(left);
+        // On a whole large image the score takes long, so it waits to be asked for.
+        let measure = self.prefs.measure && (region.is_some() || !is_large(&src));
+        let side = if left {
+            &mut self.left
+        } else {
+            &mut self.right
+        };
+        side.settings.measure = measure;
+        side.encode(id, &src, region.map(|r| (r.1, r.2)));
+    }
+
+    fn encode_right(&mut self) {
+        self.encode_side(false);
     }
 
     fn encode_left(&mut self) {
-        let id = self.next_id();
-        self.left.settings.measure = self.prefs.measure;
-        if let Some(src) = &self.source {
-            self.left.encode(id, src);
+        self.encode_side(true);
+    }
+
+    /// Encodes again when a preview no longer covers what is on screen.
+    fn follow_view(&mut self) {
+        for left in [false, true] {
+            if left && !self.left_active() {
+                continue;
+            }
+            let Some((want, _, _)) = self.region_for(left) else {
+                continue;
+            };
+            let side = if left {
+                &mut self.left
+            } else {
+                &mut self.right
+            };
+            let stale = side.region.is_none_or(|r| !contains(r, want));
+            if stale && side.changed_at.is_none() && (side.result.is_some() || side.busy) {
+                side.changed_at = Some(Instant::now());
+            }
+        }
+    }
+
+    /// Saving a preview encodes the whole image first; this saves it once that arrives.
+    fn after_encode(&mut self, left: bool) {
+        let src = self.source.clone();
+        let side = if left {
+            &mut self.left
+        } else {
+            &mut self.right
+        };
+        if side.result.as_ref().is_some_and(|r| r.region.is_none())
+            && let Some(dest) = side.save_after.take()
+        {
+            save(src.as_deref(), side, dest);
+        }
+    }
+
+    fn act(&mut self, left: bool, action: Action) {
+        let src = self.source.clone();
+        let side = if left {
+            &mut self.left
+        } else {
+            &mut self.right
+        };
+        match action {
+            Action::Cancel => side.cancel(),
+            Action::Whole => {
+                side.full = true;
+                side.changed_at = Some(Instant::now());
+            }
+            Action::Score => {
+                if let (Some(src), Some(r), Some((s, rz))) = (&src, &mut side.result, &side.sent) {
+                    r.scoring = true;
+                    let (bytes, s, rz) = (r.bytes.clone(), s.clone(), rz.clone());
+                    side.worker.score(side.result_id, src.clone(), bytes, s, rz);
+                }
+            }
+            Action::Save(dest) => {
+                if side.result.as_ref().is_some_and(|r| r.region.is_some()) {
+                    side.full = true;
+                    side.save_after = Some(dest);
+                    side.changed_at = Some(Instant::now());
+                } else {
+                    save(src.as_deref(), side, dest);
+                }
+            }
         }
     }
 
@@ -362,18 +611,26 @@ impl App {
             match event {
                 Event::Opened(id, r) => self.opened(id, r),
                 Event::Encoded(id, r) => {
-                    if self.right.take(id, r) {
+                    let src = self.source.clone();
+                    if self.right.take(id, r, src.as_deref()) {
                         self.viewer.set_right(self.right.shown());
+                        self.after_encode(false);
                     }
                 }
+                Event::Scored(id, score, time) => self.right.scored(id, score, time),
             }
         }
         while let Some(event) = self.left.worker.poll() {
-            if let Event::Encoded(id, r) = event
-                && self.left.take(id, r)
-                && self.left_active()
-            {
-                self.viewer.set_left(self.left.shown());
+            match event {
+                Event::Encoded(id, r) => {
+                    let src = self.source.clone();
+                    if self.left.take(id, r, src.as_deref()) && self.left_active() {
+                        self.viewer.set_left(self.left.shown());
+                        self.after_encode(true);
+                    }
+                }
+                Event::Scored(id, score, time) => self.left.scored(id, score, time),
+                Event::Opened(..) => {}
             }
         }
     }
@@ -395,12 +652,18 @@ impl App {
         }
     }
 
-    /// Starts encodes once the settings stopped changing.
+    /// Starts encodes once the settings stopped changing and no mouse button is held,
+    /// so a slider takes effect when it is let go.
     fn debounce(&mut self, ctx: &egui::Context) {
+        let holding = ctx.input(|i| i.pointer.any_down());
         let mut due = [false; 2];
         let left_active = self.left_active();
         for (i, side) in [&mut self.left, &mut self.right].into_iter().enumerate() {
             let Some(t) = side.changed_at else { continue };
+            if holding {
+                side.changed_at = Some(Instant::now());
+                continue;
+            }
             let waited = t.elapsed();
             if waited < DEBOUNCE {
                 ctx.request_repaint_after(DEBOUNCE - waited);
@@ -419,8 +682,6 @@ impl App {
             }
         }
     }
-
-    // ---- Undo ----
 
     fn snapshot(&self) -> Snapshot {
         // The score preference is not part of an undo step.
@@ -491,9 +752,13 @@ impl App {
     // ---- Panels ----
 
     fn prefs_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.prefs_open;
+        let mut reset_all = false;
         let p = &mut self.prefs;
+        let startup = self.startup;
+        let gpu = &self.gpu;
         egui::Window::new("Settings")
-            .open(&mut self.prefs_open)
+            .open(&mut open)
             .resizable(false)
             .collapsible(false)
             .show(ctx, |ui| {
@@ -509,11 +774,43 @@ impl App {
                 });
                 ui.separator();
                 ui.checkbox(&mut p.measure, "Compute a quality score (SSIMULACRA2)")
-                    .on_hover_text("Shown under the sizes. Takes a moment on large images.");
+                    .on_hover_text("Shown next to the times, after the image. For a whole image over 16 MP, only when you ask.");
                 ui.separator();
                 ui.weak("Right-click a setting to reset it. Ctrl+Z undoes, Ctrl+Y redoes.");
-                ui.weak("Not saved yet: these reset when the app restarts.");
+                ui.separator();
+                let secs = |d: Duration| format!("{:.2} s", d.as_secs_f32());
+                let load = startup.load.map_or("?".to_owned(), secs);
+                ui.label(format!(
+                    "Start: loading {load}, window and GPU {}, first frame {}",
+                    secs(startup.window),
+                    secs(startup.first_frame)
+                ));
+                ui.label(format!("GPU: {gpu}"));
+                if let Some((private, working)) = config::memory() {
+                    let mb = |b: usize| b as f64 / 1e6;
+                    ui.label(format!(
+                        "Memory: {:.0} MB private, {:.0} MB in use",
+                        mb(private),
+                        mb(working)
+                    ));
+                }
+                ui.separator();
+                let reset = ui.button("Reset everything").on_hover_text(
+                    "Deletes the saved settings: these options, both sides' settings \
+                     and the remembered graphics API, which is tested again on the next start.",
+                );
+                reset_all = reset.clicked();
             });
+        self.prefs_open = open;
+        if reset_all {
+            self.stored.clear();
+            self.prefs = Prefs::load(&self.stored);
+            let src = self.source.clone();
+            Self::reset(&mut self.left, src.as_deref());
+            Self::reset(&mut self.right, src.as_deref());
+        } else {
+            self.prefs.save(&mut self.stored);
+        }
     }
 
     fn unload(&mut self) {
@@ -536,16 +833,14 @@ impl App {
     }
 
     fn right_top(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         let src = self.source.clone();
         let loaded = src.is_some() || self.opening.is_some();
         let (mut open, mut unload) = (false, false);
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                unload = ui
-                    .add_enabled(loaded, Button::new("Unload").small())
-                    .clicked();
-                open = ui.add(Button::new("Open…").small()).clicked();
+                unload = ui.add_enabled(loaded, Button::new("Unload")).clicked();
+                open = ui.button("Open…").clicked();
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     file_name(ui, src.as_deref());
                 });
@@ -558,12 +853,29 @@ impl App {
         if unload {
             self.unload();
         }
-        ui.add_space(6.0);
-        sizes(ui, self.source.as_deref(), self.right.result.as_ref());
-        ui.add_space(4.0);
-        status(ui, &mut self.right, self.opening);
-        save_buttons(ui, self.source.as_deref(), &mut self.right, true);
-        ui.add_space(4.0);
+        ui.separator();
+        self.side_top(ui, false);
+    }
+
+    /// Sizes, times and score, the preview note for large images, and saving.
+    fn side_top(&mut self, ui: &mut egui::Ui, left: bool) {
+        let src = self.source.clone();
+        let src = src.as_deref();
+        let opening = if left { None } else { self.opening };
+        let shown = !left || self.left_encoded;
+        let side = if left { &self.left } else { &self.right };
+        let result = side.result.as_ref().filter(|_| shown);
+        let mut actions = Vec::new();
+        sizes(ui, src, result);
+        stats(ui, side, result, opening, self.prefs.measure, &mut actions);
+        if let Some(src) = src.filter(|s| is_large(s)) {
+            preview_note(ui, result, src, self.viewer.visible(), &mut actions);
+        }
+        save_buttons(ui, side, shown, &mut actions);
+        ui.add_space(2.0);
+        for a in actions {
+            self.act(left, a);
+        }
     }
 
     fn right_settings(&mut self, ui: &mut egui::Ui) {
@@ -586,7 +898,7 @@ impl App {
     }
 
     fn left_top(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         let was = self.left_encoded;
         let mut hide = false;
         ui.horizontal(|ui| {
@@ -594,7 +906,7 @@ impl App {
             ui.selectable_value(&mut self.left_encoded, false, "Original");
             ui.selectable_value(&mut self.left_encoded, true, "Encoded");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                hide = ui.add(Button::new("Hide").small()).clicked();
+                hide = ui.button("Hide").clicked();
             });
         });
         if was != self.left_encoded {
@@ -603,16 +915,10 @@ impl App {
         if hide {
             self.set_left_open(false);
         }
-        // Same height as the file details on the right, so both panels line up.
-        ui.label(RichText::new(" ").small());
-        ui.add_space(6.0);
-        let result = self.left.result.as_ref().filter(|_| self.left_encoded);
-        sizes(ui, self.source.as_deref(), result);
-        ui.add_space(4.0);
-        status(ui, &mut self.left, None);
-        let ready = self.left_encoded;
-        save_buttons(ui, self.source.as_deref(), &mut self.left, ready);
-        ui.add_space(4.0);
+        // As tall as the file details on the right, so both panels line up.
+        ui.label(" ");
+        ui.separator();
+        self.side_top(ui, true);
     }
 
     fn left_settings(&mut self, ui: &mut egui::Ui) {
@@ -642,8 +948,8 @@ impl App {
             if left {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let copy = ui
-                        .button("Copy to right →")
-                        .on_hover_text("Give the right side these settings");
+                        .button("→|")
+                        .on_hover_text("Copy these settings to the right side");
                     if copy.clicked() {
                         (self.right.settings, self.right.resize) = self.left.config();
                     }
@@ -651,8 +957,8 @@ impl App {
             } else {
                 if self.left_open {
                     let copy = ui
-                        .button("← Copy to left")
-                        .on_hover_text("Give the left side these settings");
+                        .button("|←")
+                        .on_hover_text("Copy these settings to the left side");
                     if copy.clicked() {
                         (self.left.settings, self.left.resize) = self.right.config();
                     }
@@ -714,8 +1020,19 @@ impl eframe::App for App {
         }
 
         self.prefs_window(&ctx);
+        if self.first_frame {
+            self.first_frame = false;
+            self.startup.first_frame = self.created.elapsed();
+            // The codec libraries load on first use. Loading them now, while you pick
+            // an image, keeps that wait out of the first encode.
+            std::thread::spawn(|| {
+                jxl::warm_up();
+                avif::warm_up();
+            });
+        }
         self.left.sync(src);
         self.right.sync(src);
+        self.follow_view();
         self.commit(&ctx, true);
         self.debounce(&ctx);
     }
@@ -748,23 +1065,27 @@ fn file_name(ui: &mut egui::Ui, src: Option<&Source>) {
     help::attach(&resp, &details);
 }
 
-/// One small line under the name: format, bit depth, alpha, size.
+/// One line under the name: format, bit depth, alpha, size.
 fn file_details(ui: &mut egui::Ui, src: Option<&Source>) {
     let text = match src {
         Some(src) => {
             let i = &src.image;
             let alpha = if i.channels == 4 { " · alpha" } else { "" };
             format!(
-                "{} · {}-bit{alpha} · {} × {}",
-                src.kind, i.bits, i.width, i.height
+                "{} · {}-bit{alpha} · {} × {} · {:.1} MP",
+                src.kind,
+                i.bits,
+                i.width,
+                i.height,
+                megapixels(src)
             )
         }
         None => "Open one, or drop it on the window".to_owned(),
     };
-    ui.add(Label::new(RichText::new(text).small().weak()).truncate());
+    ui.add(Label::new(RichText::new(text).weak()).truncate());
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Destination {
     /// Next to the original.
     Beside,
@@ -773,29 +1094,41 @@ enum Destination {
 }
 
 /// Three equal buttons. The first two never overwrite: the name gets "-compressed",
-/// and a number if needed.
-fn save_buttons(ui: &mut egui::Ui, src: Option<&Source>, side: &mut Side, available: bool) {
+/// and a number if needed. A button shows "Saved ✔" once it saved this result.
+fn save_buttons(ui: &mut egui::Ui, side: &Side, available: bool, actions: &mut Vec<Action>) {
     let ready = available && side.current();
-    let gap = ui.spacing().item_spacing.x;
-    let width = ((ui.available_width() - 2.0 * gap) / 3.0).floor();
-    ui.horizontal(|ui| {
-        let buttons = [
-            (
-                "Save copy",
-                Destination::Beside,
-                "Next to the original, as name-compressed",
-            ),
-            (
-                "To Downloads",
-                Destination::Downloads,
-                "Into your Downloads folder",
-            ),
-            ("Save as…", Destination::Ask, "Choose where"),
-        ];
-        for (label, dest, hover) in buttons {
-            let button = Button::new(label).min_size(vec2(width, 0.0));
-            if ui.add_enabled(ready, button).on_hover_text(hover).clicked() {
-                save(src, side, dest);
+    let preview = side.result.as_ref().is_some_and(|r| r.region.is_some());
+    let buttons = [
+        (
+            "Save copy",
+            Destination::Beside,
+            "Next to the original, as name-compressed",
+        ),
+        (
+            "To Downloads",
+            Destination::Downloads,
+            "Into your Downloads folder",
+        ),
+        ("Save as…", Destination::Ask, "Choose where"),
+    ];
+    ui.columns(3, |columns| {
+        for (ui, (label, dest, hover)) in columns.iter_mut().zip(buttons) {
+            ui.spacing_mut().button_padding.x = 2.0;
+            let saved = side.saved.as_ref().filter(|(d, _)| *d == dest);
+            let label = if saved.is_some() { "Saved ✔" } else { label };
+            let mut hover = match saved {
+                Some((_, name)) => format!("Saved as {name}"),
+                None => hover.to_owned(),
+            };
+            if preview {
+                hover += ". Encodes the whole image first, which can take a while.";
+            }
+            let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
+            let button = ui
+                .add_enabled_ui(ready, |ui| ui.add_sized(size, Button::new(label)))
+                .inner;
+            if button.on_hover_text(hover).clicked() {
+                actions.push(Action::Save(dest));
             }
         }
     });
@@ -837,7 +1170,7 @@ fn save(src: Option<&Source>, side: &mut Side, dest: Destination) {
     match std::fs::write(&path, &res.bytes) {
         Ok(()) => {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-            side.saved = name;
+            side.saved = name.map(|n| (dest, n));
         }
         Err(e) => side.error = Some(format!("could not save: {e}")),
     }
@@ -863,114 +1196,194 @@ fn free_name(original: &std::path::Path, dir: Option<&std::path::Path>, ext: &st
         .expect("some name is free")
 }
 
-/// One line, always present: what is happening, and Cancel while encoding.
-fn status(ui: &mut egui::Ui, side: &mut Side, opening: Option<Instant>) {
+/// Two lines, always present: encode and decode times (or what is happening) on the left,
+/// the score on the right.
+fn stats(
+    ui: &mut egui::Ui,
+    side: &Side,
+    result: Option<&Encoded>,
+    opening: Option<Instant>,
+    measure: bool,
+    actions: &mut Vec<Action>,
+) {
     let weak = ui.visuals().weak_text_color();
+    let secs = |d: Duration| format!("{:.2} s", d.as_secs_f32());
+    let text = |ui: &mut egui::Ui, t: String, color: Color32| {
+        ui.add(Label::new(RichText::new(t).color(color)).truncate())
+    };
     ui.horizontal(|ui| {
-        let busy = side.busy || opening.is_some();
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if busy {
-                if ui
-                    .add_enabled(side.busy, Button::new("Cancel").small())
-                    .clicked()
-                {
-                    side.cancel();
-                }
-                ui.add(Spinner::new());
-            }
-            let (text, hover) = if let Some(t) = opening {
-                let text = format!("Opening… {} s", t.elapsed().as_secs());
-                (RichText::new(text).color(weak), None)
+        ui.vertical(|ui| {
+            ui.set_width(150.0);
+            if let Some(t) = opening {
+                ui.horizontal(|ui| {
+                    ui.add(Spinner::new());
+                    text(ui, format!("Opening… {} s", t.elapsed().as_secs()), weak);
+                });
+                ui.label(" ");
             } else if side.busy {
-                let text = format!("Encoding… {} s", side.started.elapsed().as_secs());
-                (RichText::new(text).color(weak), None)
+                ui.horizontal(|ui| {
+                    ui.add(Spinner::new());
+                    let t = side.started.elapsed().as_secs();
+                    text(ui, format!("Encoding… {t} s"), weak);
+                });
+                if ui.add(Button::new("Cancel").small()).clicked() {
+                    actions.push(Action::Cancel);
+                }
             } else if let Some(e) = &side.error {
-                (RichText::new(e.as_str()).color(RED), Some(e.clone()))
+                text(ui, e.clone(), RED).on_hover_text(e.as_str());
+                ui.label(" ");
             } else if side.cancelled {
-                let text = "Cancelled, showing the previous result";
-                (RichText::new(text).color(weak), None)
-            } else if let Some(name) = &side.saved {
-                (RichText::new(format!("Saved as {name}")).color(GREEN), None)
-            } else if let Some(r) = &side.result {
-                let enc = r.time.as_secs_f32();
-                let dec = r.decode_time.as_secs_f32();
-                let mut text = format!("enc {enc:.2} s   dec {dec:.2} s");
-                if r.found_quality.is_some() {
-                    text += &format!("   {} tries", r.tries);
-                }
-                if r.verified {
-                    text += "   JPEG rebuilt ✔";
-                }
-                if r.missed {
-                    text += "   target not reachable";
-                }
-                let color = if r.missed { RED } else { weak };
-                let hover = "Encoding time, and the time to decode the result as a viewer would. \
-                             A target search encodes several times; its time is the total.";
-                (RichText::new(text).color(color), Some(hover.to_owned()))
+                text(ui, "Cancelled".into(), weak);
+                text(ui, "showing the previous result".into(), weak);
+            } else if let Some(r) = result {
+                let search = if r.found_quality.is_some() {
+                    format!(" for {} encodes of the target search", r.tries)
+                } else {
+                    String::new()
+                };
+                let region = if r.region.is_some() {
+                    format!(
+                        "\nOnly the part on screen was encoded: {:.0}% of the image.",
+                        r.fraction * 100.0
+                    )
+                } else {
+                    String::new()
+                };
+                let verified = if r.verified {
+                    "\n\nThe JPEG was rebuilt from the JPEG XL file and matches the original \
+                     byte for byte."
+                } else {
+                    ""
+                };
+                let enc_hover = format!(
+                    "Encoding: {}{search}\n\
+                     In brackets, the whole job: {} (resizing, encoding, decoding and preparing \
+                     the display){region}{verified}",
+                    secs(r.time),
+                    secs(r.total),
+                );
+                let dec_hover = format!(
+                    "Decoding the result, as a viewer would: {}\n\
+                     Preparing it for display: {}\n\
+                     The whole job: {}",
+                    secs(r.decode_time),
+                    secs(r.preview_time),
+                    secs(r.total),
+                );
+                let enc = format!("enc {} ({})", secs(r.time), secs(r.total));
+                text(ui, enc, weak).on_hover_text(enc_hover);
+                text(ui, format!("dec {}", secs(r.decode_time)), weak).on_hover_text(dec_hover);
             } else {
-                (RichText::new(" "), None)
-            };
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let label = ui.add(Label::new(text).truncate());
-                if let Some(h) = hover {
-                    label.on_hover_text(h);
+                ui.label(" ");
+                ui.label(" ");
+            }
+        });
+        if !measure {
+            return;
+        }
+        ui.separator();
+        ui.vertical(|ui| {
+            let hover = "SSIMULACRA2 against the source, and in brackets how long it took. \
+                         100 identical, ~90 very hard to tell apart, ~70 visible on close look, \
+                         below 50 clearly degraded.";
+            match result {
+                Some(r) if r.score.is_some() => {
+                    let v = r.score.unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(format!("score {v:.1}")).on_hover_text(hover);
+                        ui.weak(format!("({})", secs(r.score_time)))
+                            .on_hover_text(hover);
+                    });
                 }
-            });
+                Some(r) if r.scoring => {
+                    ui.horizontal(|ui| {
+                        ui.add(Spinner::new());
+                        ui.weak("score");
+                    });
+                }
+                Some(_) if !side.busy => {
+                    let button = ui.add(Button::new("Compute score").small()).on_hover_text(
+                        "Large image: the score takes a while on all of it, so it is computed \
+                         when you ask.",
+                    );
+                    if button.clicked() {
+                        actions.push(Action::Score);
+                    }
+                }
+                _ => {
+                    ui.label(" ");
+                }
+            }
         });
     });
 }
 
-/// Two lines, always present: sizes with the change, then bits per pixel and score.
-fn sizes(ui: &mut egui::Ui, src: Option<&Source>, res: Option<&Encoded>) {
-    let big = |t: String| RichText::new(t).size(18.0);
-    let percent_text = |t: String| RichText::new(t).size(24.0).strong();
-    let bpp = |bytes: usize, w: u32, h: u32| bytes as f64 * 8.0 / (w as f64 * h as f64).max(1.0);
-    let line = |ui: &mut egui::Ui, left: RichText, right: RichText| {
-        ui.horizontal(|ui| {
-            ui.label(left);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(right));
+/// For large images: what part was encoded, and a button to encode all of it.
+fn preview_note(
+    ui: &mut egui::Ui,
+    result: Option<&Encoded>,
+    src: &Source,
+    visible: Option<[f32; 4]>,
+    actions: &mut Vec<Action>,
+) {
+    let mp = megapixels(src);
+    ui.horizontal(|ui| {
+        let Some(region) = result.and_then(|r| r.region) else {
+            ui.weak(format!("Whole image, {mp:.0} MP"));
+            return;
+        };
+        let part = |v: [f32; 4]| (v[2] - v[0]) as f64 * (v[3] - v[1]) as f64 * mp;
+        let covered = part(region);
+        let zoomed_out = visible.is_some_and(|v| part(v) > covered * 1.2);
+        let hover = "Large image: only the part on screen is encoded, so changes show quickly. \
+                     Sizes are estimated from it. Saving encodes the whole image first.";
+        if zoomed_out {
+            let t = format!("Zoomed out: previewing the middle {covered:.1} MP");
+            ui.colored_label(ORANGE, t).on_hover_text(hover);
+        } else {
+            let t = format!("Preview of {covered:.1} of {mp:.0} MP, sizes estimated");
+            ui.weak(t).on_hover_text(hover);
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let all = ui.add(Button::new("Encode all").small());
+            if all.on_hover_text("Encode the whole image").clicked() {
+                actions.push(Action::Whole);
+            }
         });
-    };
-    let small = |t: String| RichText::new(t).small().weak();
+    });
+}
 
+/// Two lines, always present: sizes, then the change. A preview's size is estimated
+/// from the part that was encoded.
+fn sizes(ui: &mut egui::Ui, src: Option<&Source>, res: Option<&Encoded>) {
+    let big = |t: String| RichText::new(t).size(20.0);
+    let huge = |t: String| RichText::new(t).size(30.0).strong();
     let Some(src) = src else {
-        line(ui, big("–".into()).weak(), percent_text("–".into()).weak());
-        ui.label(small(" ".into()));
+        ui.label(big("–".into()).weak());
+        ui.label(huge("–".into()).weak());
         return;
     };
     let old = src.file_size;
-    let old_bpp = bpp(old, src.image.width, src.image.height);
     let Some(res) = res else {
-        let left = big(format!("{} → –", size_text(old)));
-        line(ui, left, percent_text("–".into()).weak());
-        ui.label(small(format!("{old_bpp:.2} bits per pixel")));
+        ui.label(big(size_text(old)));
+        ui.label(huge("–".into()).weak());
         return;
     };
-    let new = res.bytes.len();
+    let new = (res.bytes.len() as f64 / res.fraction) as usize;
+    let about = if res.region.is_some() { "~" } else { "" };
     let percent = (new as f64 / old.max(1) as f64 - 1.0) * 100.0;
     let color = match new.cmp(&old) {
         Ordering::Less => GREEN,
         Ordering::Equal => ui.visuals().text_color(),
         Ordering::Greater => RED,
     };
-    let left = big(format!("{} → {}", size_text(old), size_text(new)));
-    line(
-        ui,
-        left,
-        percent_text(format!("{percent:+.1}%")).color(color),
-    );
-    let new_bpp = bpp(new, res.width, res.height);
-    let score = res
-        .score
-        .map_or(String::new(), |v| format!("   score {v:.1}"));
-    ui.label(small(format!(
-        "{old_bpp:.2} → {new_bpp:.2} bits per pixel{score}"
-    )))
-    .on_hover_text(
-        "Score: SSIMULACRA2 against the source. 100 identical, ~90 very hard to tell \
-         apart, ~70 visible on close look, below 50 clearly degraded.",
-    );
+    ui.label(big(format!(
+        "{} → {about}{}",
+        size_text(old),
+        size_text(new)
+    )));
+    ui.label(huge(format!("{about}{percent:+.1}%")).color(color));
 }
 
 /// The settings of one side. Changes are noticed afterwards, by `Side::sync`.
@@ -979,7 +1392,7 @@ fn side_settings(ui: &mut egui::Ui, side: &mut Side, src: Option<&Source>, show:
     let jpeg_444 = src
         .filter(|s| s.jpeg.is_some() && !side.resizes(s))
         .map(|s| s.jpeg_444);
-    let last = side.last();
+    let last = side.last(src);
     format_ui(ui, &mut side.settings, jpeg_444, last, show);
     ui.separator();
     resize_ui(ui, &mut side.resize, src, show);

@@ -39,6 +39,12 @@ pub struct Last {
     pub quality: Option<f32>,
     pub kb: Option<f32>,
     pub score: Option<f32>,
+    /// Size of the source file.
+    pub original_kb: Option<f32>,
+    /// The smallest size these settings can reach, once a size target found it.
+    pub floor_kb: Option<f32>,
+    /// The last target could not be met.
+    pub missed: bool,
 }
 
 /// Shows `add` normally, or greyed out under a line saying what it `needs`, or not at all.
@@ -54,6 +60,21 @@ pub fn gated(
     } else if show_unavailable {
         ui.label(RichText::new(format!("Needs {needs}:")).small().weak());
         ui.add_enabled_ui(false, add);
+    }
+}
+
+/// Settings that belong to the one above: indented under it, and greyed out (or hidden)
+/// while that one is off.
+fn child(
+    ui: &mut egui::Ui,
+    show_unavailable: bool,
+    available: bool,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    if available || show_unavailable {
+        ui.indent("child", |ui| {
+            ui.add_enabled_ui(available, add);
+        });
     }
 }
 
@@ -171,31 +192,21 @@ fn quality_ui<T: Numeric>(
     if lossless_text.is_some() {
         modes.push((Mode::Lossless, "Lossless"));
     }
-    modes.push((Mode::Size, "Target size"));
-    modes.push((Mode::Score, "Target score"));
-    let current = modes.iter().find(|(m, _)| *m == mode).map_or("", |m| m.1);
+    modes.push((Mode::Size, "Size"));
+    modes.push((Mode::Score, "Score"));
 
     ui.add_space(2.0);
     let mut chosen = mode;
     let top = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        let combo = ComboBox::from_id_salt("mode")
-            .selected_text(current)
-            .show_ui(ui, |ui| {
-                for &(m, l) in &modes {
-                    ui.selectable_value(&mut chosen, m, l);
-                }
-            });
-        let explain = match mode {
-            Mode::Quality => text,
-            Mode::Lossless => lossless_text.unwrap_or(text),
-            Mode::Size | Mode::Score => help::TARGET,
-        };
-        help::attach(&combo.response, explain);
-        if matches!(mode, Mode::Size | Mode::Score)
-            && let Some(q) = last.quality
-        {
-            ui.label(RichText::new(format!("(quality {q:.0})")).weak());
+        for &(m, l) in &modes {
+            let button = ui.selectable_value(&mut chosen, m, l);
+            let explain = match m {
+                Mode::Quality => text,
+                Mode::Lossless => lossless_text.unwrap_or(text),
+                Mode::Size | Mode::Score => help::TARGET,
+            };
+            help::attach(&button, explain);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| match target {
             Target::Size(kb) => {
@@ -215,7 +226,11 @@ fn quality_ui<T: Numeric>(
     let mut rect = top.response.rect;
     match target {
         Target::Size(kb) => {
-            let slider = Slider::new(kb, 1.0..=10_000.0)
+            // Up to the source file's size, down to the smallest size these settings
+            // reach once that is known, else 1% of the source.
+            let top = last.original_kb.unwrap_or(10_000.0).max(2.0);
+            let bottom = last.floor_kb.unwrap_or(top / 100.0).clamp(1.0, top * 0.99);
+            let slider = Slider::new(kb, bottom..=top)
                 .logarithmic(true)
                 .clamping(SliderClamping::Edits)
                 .show_value(false);
@@ -236,6 +251,17 @@ fn quality_ui<T: Numeric>(
             rect = rect.union(wide(ui, |ui| notched(ui, quality, range)));
         }
         Target::Off => {}
+    }
+    if matches!(mode, Mode::Size | Mode::Score) {
+        // What the search settled on; everything else stays as set.
+        let found = last.quality.map_or("–".to_owned(), |q| format!("{q:.0}"));
+        let line = ui.horizontal(|ui| {
+            ui.weak(format!("found quality {found}"));
+            if last.missed {
+                ui.colored_label(egui::Color32::from_rgb(235, 95, 85), "target not reachable");
+            }
+        });
+        rect = rect.union(line.response.rect);
     }
 
     if chosen != mode {
@@ -363,10 +389,10 @@ fn optional_value(
     if on != value.is_some() {
         *value = on.then_some(fallback);
     }
-    let second = match value {
-        Some(v) => row(ui, v, 0..=100, label, text).0,
-        None => false,
-    };
+    let mut second = false;
+    if let Some(v) = value {
+        ui.indent("child", |ui| second = row(ui, v, 0..=100, label, text).0);
+    }
     Row(first.0 || second)
 }
 
@@ -392,7 +418,16 @@ pub fn format_ui(
     show: bool,
 ) {
     let formats: Vec<(Format, &str)> = Format::ALL.iter().map(|&f| (f, f.name())).collect();
-    choice(ui, &mut s.format, &formats, "format", help::FORMAT).reset(&mut s.format, Format::Webp);
+    let current = formats.iter().find(|f| f.0 == s.format).map_or("", |f| f.1);
+    let combo = ComboBox::from_id_salt("format")
+        .selected_text(current)
+        .show_ui(ui, |ui| {
+            for &(f, l) in &formats {
+                ui.selectable_value(&mut s.format, f, l);
+            }
+        });
+    help::attach(&combo.response, help::FORMAT);
+    Row::of(ui, combo.response.rect).reset(&mut s.format, Format::Webp);
     let t = &mut s.target;
     match s.format {
         Format::Jxl => jxl_ui(ui, &mut s.jxl, t, &mut s.threads, jpeg_444, last, show),
@@ -574,7 +609,7 @@ fn avif_ui(
                 help::AVIF_GRAIN,
             )
             .reset(&mut s.grain, d.grain);
-            gated(ui, show, s.grain > 0, "noise synthesis above 0", |ui| {
+            child(ui, show, s.grain > 0, |ui| {
                 let text = "Remove original noise first";
                 checkbox(ui, &mut s.grain_denoise, text, help::AVIF_GRAIN_DENOISE)
                     .reset(&mut s.grain_denoise, d.grain_denoise);
@@ -586,24 +621,18 @@ fn avif_ui(
                 help::AVIF_QM,
             )
             .reset(&mut s.quant_matrices, d.quant_matrices);
-            gated(
-                ui,
-                show,
-                s.quant_matrices,
-                "quantisation matrices on",
-                |ui| {
-                    row(ui, &mut s.qm_min, 0..=15, "QM min", help::AVIF_QM)
-                        .reset(&mut s.qm_min, d.qm_min);
-                    row(ui, &mut s.qm_max, 0..=15, "QM max", help::AVIF_QM)
-                        .reset(&mut s.qm_max, d.qm_max);
-                },
-            );
+            child(ui, show, s.quant_matrices, |ui| {
+                row(ui, &mut s.qm_min, 0..=15, "QM min", help::AVIF_QM)
+                    .reset(&mut s.qm_min, d.qm_min);
+                row(ui, &mut s.qm_max, 0..=15, "QM max", help::AVIF_QM)
+                    .reset(&mut s.qm_max, d.qm_max);
+            });
         });
         gated(ui, show, svt, "SVT-AV1", |ui| {
             let text = help::AVIF_VARIANCE_BOOST;
             checkbox(ui, &mut s.variance_boost, "Variance boost", text)
                 .reset(&mut s.variance_boost, d.variance_boost);
-            gated(ui, show, s.variance_boost, "variance boost on", |ui| {
+            child(ui, show, s.variance_boost, |ui| {
                 row(ui, &mut s.variance_strength, 1..=4, "boost strength", text)
                     .reset(&mut s.variance_strength, d.variance_strength);
                 row(ui, &mut s.variance_octile, 1..=8, "boost octile", text)
@@ -639,7 +668,7 @@ fn avif_ui(
             help::AVIF_TILING,
         )
         .reset(&mut s.auto_tiling, d.auto_tiling);
-        gated(ui, show, !s.auto_tiling, "automatic tiling off", |ui| {
+        child(ui, show, !s.auto_tiling, |ui| {
             row(
                 ui,
                 &mut s.tile_rows_log2,
@@ -725,7 +754,7 @@ fn webp_ui(ui: &mut egui::Ui, s: &mut webp::Settings, target: &mut Target, last:
             row(ui, &mut s.sns, 0..=100, "noise shaping", help::WEBP_SNS).reset(&mut s.sns, d.sns);
             checkbox(ui, &mut s.autofilter, "Auto filter", help::WEBP_FILTER)
                 .reset(&mut s.autofilter, d.autofilter);
-            gated(ui, show, !s.autofilter, "auto filter off", |ui| {
+            child(ui, show, !s.autofilter, |ui| {
                 row(
                     ui,
                     &mut s.filter_strength,
@@ -899,7 +928,7 @@ fn jpeg_ui(ui: &mut egui::Ui, s: &mut jpeg::Settings, target: &mut Target, last:
                 help::JPEGLI_TABLES,
             )
             .reset(&mut s.standard_tables, d.standard_tables);
-            gated(ui, show, s.progressive, "progressive on", |ui| {
+            child(ui, show, s.progressive, |ui| {
                 let text = help::JPEGLI_PROGRESSIVE;
                 row(
                     ui,
@@ -961,7 +990,7 @@ fn jpeg_ui(ui: &mut egui::Ui, s: &mut jpeg::Settings, target: &mut Target, last:
             let text = help::JPEG_TRELLIS;
             checkbox(ui, &mut s.trellis, "Trellis quantisation", text)
                 .reset(&mut s.trellis, d.trellis);
-            gated(ui, show, s.trellis, "trellis on", |ui| {
+            child(ui, show, s.trellis, |ui| {
                 checkbox(ui, &mut s.trellis_dc, "Trellis on DC", text)
                     .reset(&mut s.trellis_dc, d.trellis_dc);
                 checkbox(ui, &mut s.trellis_multipass, "Trellis multipass", text)
@@ -994,7 +1023,7 @@ fn png_ui(ui: &mut egui::Ui, s: &mut png::Settings, show: bool) {
         help::PNG_PALETTE,
     )
     .reset(&mut s.reduce_palette, d.reduce_palette);
-    gated(ui, show, s.reduce_palette, "reduce palette on", |ui| {
+    child(ui, show, s.reduce_palette, |ui| {
         main_slider(ui, &mut s.colors, 2..=256, "colours", help::PNG_PALETTE)
             .reset(&mut s.colors, d.colors);
         main_slider(ui, &mut s.dither, 0.0..=1.0, "dithering", help::PNG_DITHER)
@@ -1024,7 +1053,7 @@ pub fn resize_ui(ui: &mut egui::Ui, r: &mut Resize, src: Option<&Source>, show: 
             r.fit_to(w, h);
         }
     }
-    gated(ui, show, r.enabled, "resize on", |ui| {
+    child(ui, show, r.enabled, |ui| {
         let line = ui.horizontal(|ui| {
             let (w0, h0) = (r.width, r.height);
             ui.add(DragValue::new(&mut r.width).range(1..=65535));

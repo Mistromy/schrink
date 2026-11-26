@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod codec;
+mod config;
 mod controls;
 mod help;
 mod pixels;
@@ -9,18 +10,23 @@ mod viewer;
 mod worker;
 
 use eframe::{egui, egui_wgpu, wgpu};
+use std::time::Instant;
 
 fn main() -> eframe::Result {
+    let started = Instant::now();
+    let load = config::process_age();
+    let stored = config::Stored::load();
+
     let mut gpu = egui_wgpu::WgpuConfiguration::default();
-    if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut gpu.wgpu_setup {
-        // By default every graphics API is tried (Vulkan, DX12, OpenGL), which loads all
-        // their drivers. DX12 alone starts faster and uses less memory. WGPU_BACKEND overrides.
-        if wgpu::Backends::from_env().is_none() {
-            setup.instance_descriptor.backends = wgpu::Backends::DX12;
-        }
-        // The viewer is light work: no need to wake a second, power-hungry GPU.
-        if wgpu::PowerPreference::from_env().is_none() {
-            setup.power_preference = wgpu::PowerPreference::LowPower;
+    // The first run tries every graphics API (Vulkan, DX12, OpenGL) and remembers the one
+    // wgpu picked, so later runs start only that one. WGPU_BACKEND still overrides.
+    if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut gpu.wgpu_setup
+        && wgpu::Backends::from_env().is_none()
+        && let Some(name) = stored.get_str("backend")
+    {
+        let backends = wgpu::Backends::from_comma_list(name);
+        if !backends.is_empty() {
+            setup.instance_descriptor.backends = backends;
         }
     }
     let options = eframe::NativeOptions {
@@ -33,6 +39,13 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "imageconvert",
         options,
-        Box::new(|cc| Ok(Box::new(ui::App::new(cc)?))),
+        Box::new(move |cc| {
+            let startup = config::Startup {
+                load,
+                window: started.elapsed(),
+                first_frame: Default::default(),
+            };
+            Ok(Box::new(ui::App::new(cc, stored, startup)?))
+        }),
     )
 }
