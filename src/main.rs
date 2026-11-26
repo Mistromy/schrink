@@ -53,7 +53,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "imageconvert",
+        "Schrink",
         options,
         Box::new(move |cc| {
             let startup = config::Startup {

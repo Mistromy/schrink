@@ -1,5 +1,6 @@
 [package]
-name = "imageconvert"
+name = "schrink"
+description = "Image compression with side-by-side comparison"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"

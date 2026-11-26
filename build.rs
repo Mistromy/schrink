@@ -24,6 +24,9 @@ fn main() {
     // The icon inside the exe, which Explorer, shortcuts and pinned taskbar buttons show.
     let mut resource = winresource::WindowsResource::new();
     resource.set_icon("assets/logo.ico");
+    // What Task Manager and the file's Properties show.
+    resource.set("ProductName", "Schrink");
+    resource.set("FileDescription", "Schrink");
     resource
         .compile()
         .expect("could not add the icon to the exe (needs the Windows SDK's rc.exe)");

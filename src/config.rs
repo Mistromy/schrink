@@ -1,4 +1,4 @@
-//! Settings kept between runs, as `key=value` lines in %APPDATA%\imageconvert\settings.txt,
+//! Settings kept between runs, as `key=value` lines in %APPDATA%\schrink\settings.txt,
 //! and measurements of start time and memory for the ⚙ Settings window.
 use std::{collections::BTreeMap, path::PathBuf, str::FromStr, time::Duration};
 
@@ -6,8 +6,14 @@ use std::{collections::BTreeMap, path::PathBuf, str::FromStr, time::Duration};
 pub struct Stored(BTreeMap<String, String>);
 
 fn path() -> Option<PathBuf> {
-    let dir = std::env::var_os("APPDATA")?;
-    Some(PathBuf::from(dir).join("imageconvert").join("settings.txt"))
+    let appdata = PathBuf::from(std::env::var_os("APPDATA")?);
+    let dir = appdata.join("schrink");
+    // Settings from before the app was renamed move over once.
+    let old = appdata.join("imageconvert");
+    if !dir.exists() && old.is_dir() {
+        let _ = std::fs::rename(&old, &dir);
+    }
+    Some(dir.join("settings.txt"))
 }
 
 impl Stored {

@@ -448,9 +448,12 @@ mod tests {
                 rgb.extend([(x * 2) as u8 + n, (y * 3) as u8 + n, 160 - n]);
             }
         }
-        let dir = std::env::temp_dir().join("imageconvert-tests");
+        let dir = std::env::temp_dir().join("schrink-tests");
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!("test.{ext}"));
+        // One file per test: tests run in parallel.
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("test").replace("::", "-");
+        let path = dir.join(format!("{name}.{ext}"));
         image::save_buffer(&path, &rgb, w, h, image::ExtendedColorType::Rgb8).unwrap();
         Arc::new(pixels::open(&path, LIMIT, &Cancel::default()).unwrap())
     }

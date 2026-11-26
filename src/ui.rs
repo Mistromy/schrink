@@ -1308,7 +1308,7 @@ fn pasted() -> Result<PathBuf, String> {
         return Ok(first);
     }
     if let Ok(image) = clipboard.get_image() {
-        let dir = std::env::temp_dir().join("imageconvert");
+        let dir = std::env::temp_dir().join("schrink");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let path = dir.join(PASTED);
         image::save_buffer(
