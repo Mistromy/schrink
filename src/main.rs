@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod codec;
+mod controls;
 mod help;
 mod pixels;
 mod ui;

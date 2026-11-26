@@ -1,22 +1,24 @@
 //! GPU image comparison. Pan, zoom, split and difference are all done in the shader.
 use crate::pixels::Preview;
 use eframe::{
-    egui::{self, Align2, Color32, CursorIcon, FontId, Key, Pos2, Rect, Sense, Vec2, pos2, vec2},
+    egui::{
+        self, Align, Align2, Color32, CursorIcon, FontId, Key, Label, Layout, Pos2, Rect, RichText,
+        Sense, Slider, UiBuilder, Vec2, pos2, vec2,
+    },
     egui_wgpu::{self, RenderState, wgpu},
 };
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {
     Split,
-    Original,
-    Result,
+    Left,
+    Right,
     Difference,
 }
 
 pub struct Viewer {
     rs: RenderState,
     size: Option<Vec2>,
-    has_result: bool,
     pub mode: Mode,
     pub gain: f32,
     split: f32,
@@ -31,6 +33,7 @@ struct Gpu {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     params: wgpu::Buffer,
+    original: Option<wgpu::TextureView>,
     a: Option<wgpu::TextureView>,
     b: Option<wgpu::TextureView>,
     bind: Option<wgpu::BindGroup>,
@@ -45,7 +48,6 @@ impl Viewer {
         Self {
             rs,
             size: None,
-            has_result: false,
             mode: Mode::Split,
             gain: 8.0,
             split: 0.5,
@@ -60,31 +62,31 @@ impl Viewer {
         rs.device.limits().max_texture_dimension_2d
     }
 
+    /// Shows a new image on both sides until results arrive.
     pub fn set_original(&mut self, p: &Preview) {
         let view = self.upload(p);
         self.size = Some(vec2(p.width as f32, p.height as f32));
-        self.has_result = false;
         self.fit = true;
         self.bind(|g| {
-            g.b = Some(view.clone()); // until the first result arrives
-            g.a = Some(view);
+            g.a = Some(view.clone());
+            g.b = Some(view.clone());
+            g.original = Some(view);
         });
     }
 
-    pub fn set_result(&mut self, p: &Preview) {
-        let view = self.upload(p);
-        self.has_result = true;
-        self.bind(|g| g.b = Some(view));
+    /// None shows the original on that side.
+    pub fn set_left(&mut self, p: Option<&Preview>) {
+        let view = p.map(|p| self.upload(p));
+        self.bind(|g| g.a = view.or_else(|| g.original.clone()));
     }
 
-    /// Back to showing only the original.
-    pub fn clear_result(&mut self) {
-        self.has_result = false;
+    pub fn set_right(&mut self, p: Option<&Preview>) {
+        let view = p.map(|p| self.upload(p));
+        self.bind(|g| g.b = view.or_else(|| g.original.clone()));
     }
 
-    /// Screen pixels per image pixel.
-    pub fn zoom(&self, ppp: f32) -> f32 {
-        self.scale * ppp
+    pub fn fit(&mut self) {
+        self.fit = true;
     }
 
     fn upload(&self, p: &Preview) -> wgpu::TextureView {
@@ -147,7 +149,8 @@ impl Viewer {
         g.bind = Some(bind);
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    /// Returns true when the left label was clicked.
+    pub fn show(&mut self, ui: &mut egui::Ui, left: &str, right: &str) -> bool {
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let Some(size) = self.size else {
             ui.painter().text(
@@ -157,7 +160,7 @@ impl Viewer {
                 FontId::proportional(22.0),
                 ui.visuals().weak_text_color(),
             );
-            return;
+            return false;
         };
         let ppp = ui.ctx().pixels_per_point();
 
@@ -173,7 +176,7 @@ impl Viewer {
 
         // Dragging near the line moves it, anywhere else pans.
         let split_x = rect.left() + self.split * rect.width();
-        let split_mode = self.mode == Mode::Split && self.has_result;
+        let split_mode = self.mode == Mode::Split;
         let near = |p: Pos2| split_mode && (p.x - split_x).abs() < 10.0;
         if resp.drag_started() {
             self.dragging_split = ui.input(|i| i.pointer.press_origin()).is_some_and(near);
@@ -201,11 +204,7 @@ impl Viewer {
 
         let typing = ui.ctx().memory(|m| m.focused().is_some());
         let peek = !typing && ui.input(|i| i.key_down(Key::Space));
-        let mode = if peek || !self.has_result {
-            Mode::Original
-        } else {
-            self.mode
-        };
+        let mode = if peek { Mode::Left } else { self.mode };
         let params: [f32; PARAM_COUNT] = [
             rect.width(),
             rect.height(),
@@ -225,21 +224,73 @@ impl Viewer {
             Draw { params },
         ));
 
-        if mode == Mode::Split {
-            let font = FontId::proportional(13.0);
-            let y = rect.top() + 8.0;
-            let left = pos2(rect.left() + 8.0, y);
-            let right = pos2(rect.right() - 8.0, y);
-            let p = ui.painter();
-            p.text(
-                left,
-                Align2::LEFT_TOP,
-                "Original",
-                font.clone(),
-                Color32::WHITE,
-            );
-            p.text(right, Align2::RIGHT_TOP, "Result", font, Color32::WHITE);
-        }
+        // Labels: the left one is a button that opens that side's settings.
+        let top = rect.top() + 8.0;
+        let half = rect.width() / 2.0 - 12.0;
+        let left_rect = Rect::from_min_size(pos2(rect.left() + 8.0, top), vec2(half, 30.0));
+        let right_rect =
+            Rect::from_min_size(pos2(rect.right() - 8.0 - half, top), vec2(half, 30.0));
+        let mut l = ui.new_child(
+            UiBuilder::new()
+                .max_rect(left_rect)
+                .layout(Layout::left_to_right(Align::Min)),
+        );
+        let clicked = l
+            .button(left)
+            .on_hover_text("Settings for the left side")
+            .clicked();
+        let mut r = ui.new_child(
+            UiBuilder::new()
+                .max_rect(right_rect)
+                .layout(Layout::right_to_left(Align::Min)),
+        );
+        let text = RichText::new(right)
+            .color(Color32::WHITE)
+            .background_color(Color32::from_black_alpha(160));
+        r.add(Label::new(text).selectable(false));
+
+        self.bottom_bar(ui, rect, ppp);
+        clicked
+    }
+
+    /// Compare mode, difference gain and zoom, drawn over the bottom of the image.
+    fn bottom_bar(&mut self, ui: &mut egui::Ui, rect: Rect, ppp: f32) {
+        let shade = egui::Frame::new()
+            .fill(Color32::from_black_alpha(170))
+            .inner_margin(4.0);
+        let bar = Rect::from_min_max(
+            pos2(rect.left() + 8.0, rect.bottom() - 40.0),
+            pos2(rect.right() - 8.0, rect.bottom() - 8.0),
+        );
+        let mut left = ui.new_child(
+            UiBuilder::new()
+                .max_rect(bar)
+                .layout(Layout::left_to_right(Align::Max)),
+        );
+        shade.show(&mut left, |ui| {
+            ui.horizontal(|ui| {
+                let m = &mut self.mode;
+                ui.selectable_value(m, Mode::Split, "Split");
+                ui.selectable_value(m, Mode::Left, "Left")
+                    .on_hover_text("Hold Space to see the left side");
+                ui.selectable_value(m, Mode::Right, "Right");
+                ui.selectable_value(m, Mode::Difference, "Difference");
+                if self.mode == Mode::Difference {
+                    let gain = Slider::new(&mut self.gain, 1.0..=64.0).logarithmic(true);
+                    ui.add(gain.text("gain"));
+                }
+            });
+        });
+        let mut right = ui.new_child(
+            UiBuilder::new()
+                .max_rect(bar)
+                .layout(Layout::right_to_left(Align::Max)),
+        );
+        shade.show(&mut right, |ui| {
+            let zoom = format!("{:.0}%", self.scale * ppp * 100.0);
+            ui.add(Label::new(RichText::new(zoom).color(Color32::WHITE)).selectable(false))
+                .on_hover_text("Scroll to zoom, double-click to fit");
+        });
     }
 
     fn zoom_at(&mut self, mouse: Pos2, rect: Rect, factor: f32, ppp: f32) {
@@ -364,6 +415,7 @@ impl Gpu {
             layout,
             sampler,
             params,
+            original: None,
             a: None,
             b: None,
             bind: None,

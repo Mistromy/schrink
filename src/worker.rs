@@ -1,7 +1,7 @@
 //! One background thread. A newer job replaces a waiting one and stops a running one.
 use crate::{
-    codec::jxl::{self, Cancel},
-    pixels::{self, Preview, Source},
+    codec::{self, Format, jxl::Cancel},
+    pixels::{self, Preview, Resize, Source},
 };
 use eframe::egui;
 use std::{
@@ -15,8 +15,10 @@ pub struct Encoded {
     pub bytes: Vec<u8>,
     pub preview: Preview,
     pub time: Duration,
-    /// What produced this result.
-    pub settings: jxl::Settings,
+    /// Output size, which differs from the source when resized.
+    pub width: u32,
+    pub height: u32,
+    pub format: Format,
     /// Set for JPEG recompression, once the JPEG was rebuilt and compared.
     pub verified: bool,
 }
@@ -28,7 +30,7 @@ pub enum Event {
 
 enum Job {
     Open(u64, PathBuf),
-    Encode(u64, Arc<Source>, jxl::Settings),
+    Encode(u64, Arc<Source>, codec::Settings, Resize),
 }
 
 #[derive(Default)]
@@ -78,8 +80,8 @@ impl Worker {
         self.replace(Some(Job::Open(id, path)));
     }
 
-    pub fn encode(&self, id: u64, src: Arc<Source>, s: jxl::Settings) {
-        self.replace(Some(Job::Encode(id, src, s)));
+    pub fn encode(&self, id: u64, src: Arc<Source>, s: codec::Settings, r: Resize) {
+        self.replace(Some(Job::Encode(id, src, s, r)));
     }
 
     pub fn cancel(&self) {
@@ -114,33 +116,42 @@ fn run(job: Job, limit: u32, cancel: &Cancel) -> Event {
             let r = catch_unwind(work).unwrap_or_else(|_| Err(crashed()));
             Event::Opened(id, r.map(Arc::new))
         }
-        Job::Encode(id, src, s) => {
-            let work = AssertUnwindSafe(|| encode(&src, &s, limit, cancel));
+        Job::Encode(id, src, s, r) => {
+            let work = AssertUnwindSafe(|| encode(&src, &s, &r, limit, cancel));
             let r = catch_unwind(work).unwrap_or_else(|_| Err(crashed()));
             Event::Encoded(id, r)
         }
     }
 }
 
-fn encode(src: &Source, s: &jxl::Settings, limit: u32, cancel: &Cancel) -> Result<Encoded, String> {
+fn encode(
+    src: &Source,
+    s: &codec::Settings,
+    r: &Resize,
+    limit: u32,
+    cancel: &Cancel,
+) -> Result<Encoded, String> {
     let start = Instant::now();
-    let jpeg = src.jpeg.as_ref().filter(|_| s.recompress_jpeg);
-    let bytes = match jpeg {
-        Some(j) => jxl::recompress_jpeg(j, s, cancel)?,
-        None => jxl::encode(&src.image, s, cancel)?,
+    let resized = match r.target(src.image.width, src.image.height) {
+        Some((w, h)) => Some(pixels::resize(&src.image, w, h, r.filter)?),
+        None => None,
     };
+    let image = resized.as_ref().unwrap_or(&src.image);
+    let (width, height) = (image.width, image.height);
+    // Recompression needs the original JPEG data, so not after resizing.
+    let jpeg = src.jpeg.as_deref().filter(|_| resized.is_none());
+    let (bytes, verified) = codec::encode(image, jpeg, s, cancel)?;
     let time = start.elapsed();
-    if let Some(j) = jpeg
-        && jxl::reconstruct_jpeg(&bytes, s.threads, cancel)? != *j
-    {
-        return Err("check failed: the rebuilt JPEG differs from the original".into());
-    }
-    let decoded = jxl::decode(&bytes, src.image.icc.as_deref(), s.threads, cancel)?;
+    drop(resized);
+    let icc = src.image.icc.as_deref();
+    let decoded = codec::decode(&bytes, s.format, icc, s.threads, cancel)?;
     Ok(Encoded {
         preview: decoded.preview(limit),
         bytes,
         time,
-        settings: s.clone(),
-        verified: jpeg.is_some(),
+        width,
+        height,
+        format: s.format,
+        verified,
     })
 }

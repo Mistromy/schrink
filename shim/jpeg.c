@@ -1,0 +1,141 @@
+/* MozJPEG encoding behind a plain C function.
+ * libjpeg reports errors with longjmp, which must never cross Rust code,
+ * so it is caught here and turned into a return value. */
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "jpeglib.h"
+
+typedef struct {
+    int quality;          /* 0-100 */
+    int fastest;          /* libjpeg-turbo defaults, no MozJPEG extensions */
+    int progressive;
+    int optimize_coding;
+    int arithmetic;
+    int smoothing;        /* 0-100 */
+    int color_space;      /* 1 grey, 2 RGB, 3 YCbCr */
+    int quant_table;      /* 0-8, -1 default */
+    int trellis;
+    int trellis_dc;
+    int trellis_multipass;
+    int trellis_opt_zero;
+    int trellis_opt_table;
+    int trellis_loops;
+    int deringing;
+    int subsampling;      /* 0 default, 1 4:4:4, 2 4:2:2, 3 4:2:0 */
+} shim_jpeg_options;
+
+struct shim_error {
+    struct jpeg_error_mgr base;
+    jmp_buf jump;
+    char *message;
+    int message_len;
+};
+
+static void shim_error_exit(j_common_ptr cinfo) {
+    struct shim_error *err = (struct shim_error *)cinfo->err;
+    char text[JMSG_LENGTH_MAX];
+    (*cinfo->err->format_message)(cinfo, text);
+    if (err->message && err->message_len > 0) {
+        strncpy(err->message, text, (size_t)err->message_len - 1);
+        err->message[err->message_len - 1] = 0;
+    }
+    longjmp(err->jump, 1);
+}
+
+static void shim_no_output(j_common_ptr cinfo) { (void)cinfo; }
+
+/* `pixels`: 8-bit RGB, 3 bytes per pixel, rows packed.
+ * On success returns 0 and *out must be released with shim_jpeg_free. */
+int shim_jpeg_encode(const unsigned char *pixels, int width, int height,
+                     const shim_jpeg_options *o, const unsigned char *icc,
+                     unsigned int icc_len, unsigned char **out,
+                     unsigned long *out_len, char *message, int message_len) {
+    struct jpeg_compress_struct cinfo;
+    struct shim_error err;
+    /* volatile: must survive the longjmp */
+    unsigned char *volatile buffer = NULL;
+    unsigned long buffer_len = 0;
+
+    memset(&cinfo, 0, sizeof(cinfo));
+    cinfo.err = jpeg_std_error(&err.base);
+    err.base.error_exit = shim_error_exit;
+    err.base.output_message = shim_no_output;
+    err.message = message;
+    err.message_len = message_len;
+    *out = NULL;
+    *out_len = 0;
+
+    if (setjmp(err.jump)) {
+        jpeg_destroy_compress(&cinfo);
+        if (buffer) free(buffer);
+        return 1;
+    }
+
+    jpeg_create_compress(&cinfo);
+    jpeg_mem_dest(&cinfo, (unsigned char **)&buffer, &buffer_len);
+    cinfo.image_width = (JDIMENSION)width;
+    cinfo.image_height = (JDIMENSION)height;
+    cinfo.input_components = 3;
+    cinfo.in_color_space = JCS_RGB;
+
+    jpeg_c_set_int_param(&cinfo, JINT_COMPRESS_PROFILE,
+                         o->fastest ? JCP_FASTEST : JCP_MAX_COMPRESSION);
+    jpeg_set_defaults(&cinfo);
+    jpeg_set_colorspace(&cinfo, (J_COLOR_SPACE)o->color_space);
+
+    if (!o->fastest) {
+        if (o->quant_table >= 0)
+            jpeg_c_set_int_param(&cinfo, JINT_BASE_QUANT_TBL_IDX, o->quant_table);
+        jpeg_c_set_bool_param(&cinfo, JBOOLEAN_TRELLIS_QUANT, o->trellis);
+        jpeg_c_set_bool_param(&cinfo, JBOOLEAN_TRELLIS_QUANT_DC, o->trellis_dc);
+        jpeg_c_set_bool_param(&cinfo, JBOOLEAN_USE_SCANS_IN_TRELLIS, o->trellis_multipass);
+        jpeg_c_set_bool_param(&cinfo, JBOOLEAN_TRELLIS_EOB_OPT, o->trellis_opt_zero);
+        jpeg_c_set_bool_param(&cinfo, JBOOLEAN_TRELLIS_Q_OPT, o->trellis_opt_table);
+        jpeg_c_set_int_param(&cinfo, JINT_TRELLIS_NUM_LOOPS, o->trellis_loops);
+        jpeg_c_set_bool_param(&cinfo, JBOOLEAN_OVERSHOOT_DERINGING, o->deringing);
+    }
+    jpeg_set_quality(&cinfo, o->quality, TRUE);
+    cinfo.optimize_coding = o->optimize_coding ? TRUE : FALSE;
+    cinfo.smoothing_factor = o->smoothing;
+    if (o->arithmetic) {
+        cinfo.arith_code = TRUE;
+        cinfo.optimize_coding = FALSE;
+    }
+
+    if (o->color_space == JCS_YCbCr && o->subsampling > 0) {
+        int h = o->subsampling == 1 ? 1 : 2;
+        int v = o->subsampling == 3 ? 2 : 1;
+        cinfo.comp_info[0].h_samp_factor = h;
+        cinfo.comp_info[0].v_samp_factor = v;
+        cinfo.comp_info[1].h_samp_factor = 1;
+        cinfo.comp_info[1].v_samp_factor = 1;
+        cinfo.comp_info[2].h_samp_factor = 1;
+        cinfo.comp_info[2].v_samp_factor = 1;
+    }
+
+    if (o->progressive) {
+        jpeg_simple_progression(&cinfo);
+    } else {
+        cinfo.num_scans = 0;
+        cinfo.scan_info = NULL;
+    }
+
+    jpeg_start_compress(&cinfo, TRUE);
+    if (icc && icc_len > 0) jpeg_write_icc_profile(&cinfo, icc, icc_len);
+
+    while (cinfo.next_scanline < cinfo.image_height) {
+        JSAMPROW row = (JSAMPROW)&pixels[(size_t)cinfo.next_scanline * (size_t)width * 3];
+        jpeg_write_scanlines(&cinfo, &row, 1);
+    }
+    jpeg_finish_compress(&cinfo);
+    jpeg_destroy_compress(&cinfo);
+
+    *out = buffer;
+    *out_len = buffer_len;
+    return 0;
+}
+
+void shim_jpeg_free(unsigned char *buffer) { free(buffer); }
