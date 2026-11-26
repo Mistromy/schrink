@@ -1,5 +1,6 @@
 """Downloads the prebuilt AVIF libraries (libavif, SVT-AV1, libaom, dav1d, rav1e)
-from conda-forge into codecs/avif. Only Python's standard library plus `zstandard`.
+from conda-forge into codecs/avif, with their license files in codecs/avif/licenses.
+Only Python's standard library plus `zstandard`.
 
     python -m pip install zstandard
     python fetch_avif.py
@@ -42,12 +43,27 @@ def fetch(name: str, sha256: str) -> bytes:
     return data
 
 
-def extract(conda: bytes) -> None:
-    """A .conda file is a zip holding pkg-*.tar.zst; copy its DLLs, libs and headers."""
+def untar(z: zipfile.ZipFile, prefix: str) -> tarfile.TarFile:
+    inner = next(n for n in z.namelist() if n.startswith(prefix) and n.endswith(".tar.zst"))
+    data = zstandard.ZstdDecompressor().stream_reader(io.BytesIO(z.read(inner))).read()
+    return tarfile.open(fileobj=io.BytesIO(data))
+
+
+def extract(conda: bytes, package: str) -> None:
+    """A .conda file is a zip holding pkg-*.tar.zst (the files) and info-*.tar.zst
+    (metadata, including the license texts). Copies DLLs, libs, headers and licenses."""
     with zipfile.ZipFile(io.BytesIO(conda)) as z:
-        inner = next(n for n in z.namelist() if n.startswith("pkg-") and n.endswith(".tar.zst"))
-        tar_bytes = zstandard.ZstdDecompressor().stream_reader(io.BytesIO(z.read(inner))).read()
-    with tarfile.open(fileobj=io.BytesIO(tar_bytes)) as tar:
+        info = untar(z, "info-")
+        files = untar(z, "pkg-")
+    with info:
+        for m in info.getmembers():
+            path = Path(m.name)
+            if m.isfile() and path.parts[:2] == ("info", "licenses"):
+                target = OUT / "licenses" / package / Path(*path.parts[2:])
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with info.extractfile(m) as src, open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+    with files as tar:
         for m in tar.getmembers():
             if not m.isfile():
                 continue
@@ -72,7 +88,9 @@ def main() -> None:
     if OUT.exists():
         shutil.rmtree(OUT)
     for name, sha in PACKAGES:
-        extract(fetch(name, sha))
+        # "libavif16-1.4.2-h2664428_7.conda" -> "libavif16"
+        package = name.rsplit("-", 2)[0]
+        extract(fetch(name, sha), package)
     print("\nDone. Files:")
     for f in sorted(OUT.rglob("*")):
         if f.is_file():

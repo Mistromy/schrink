@@ -1,5 +1,7 @@
-"""Downloads the jpegli source (and the Highway SIMD library it uses) into codecs/jpegli.
-Cargo then compiles it with the rest of the app. Standard library only.
+"""Downloads the jpegli source (and the Highway SIMD library it uses) into codecs/jpegli,
+with their license files in codecs/jpegli/licenses. Cargo then compiles it with the rest
+of the app. Files that did not change are left alone, so running this again does not cause
+a rebuild. Standard library only.
 
     python fetch_jpegli.py
 
@@ -22,6 +24,15 @@ SOURCES = [
 ]
 # Only these files are needed from libjpeg-turbo: the public header and config template.
 TURBO_FILES = {"jpeglib.h", "jmorecfg.h", "jconfig.h.in"}
+# License and patent files at the top of each repository.
+LICENSE_FILES = {"LICENSE", "LICENSE-BSD3", "PATENTS", "LICENSE.md", "README.ijg"}
+
+
+def write(target: Path, data: bytes) -> None:
+    if target.exists() and target.read_bytes() == data:
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
 
 
 def fetch(repo: str, commit: str) -> bytes:
@@ -33,14 +44,15 @@ def fetch(repo: str, commit: str) -> bytes:
 
 
 def main() -> None:
-    if OUT.exists():
-        shutil.rmtree(OUT)
     for repo, commit, keep, dest in SOURCES:
         with zipfile.ZipFile(io.BytesIO(fetch(repo, commit))) as z:
             for name in z.namelist():
                 if name.endswith("/"):
                     continue
                 inner = name.split("/", 1)[1]  # drop "repo-commit/"
+                if inner in LICENSE_FILES:
+                    write(OUT / "licenses" / repo.split("/")[1] / inner, z.read(name))
+                    continue
                 if repo.startswith("libjpeg-turbo"):
                     if inner not in TURBO_FILES:
                         continue
@@ -49,8 +61,7 @@ def main() -> None:
                     target = OUT / dest / inner[len(keep):]
                 else:
                     continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(z.read(name))
+                write(target, z.read(name))
     needed = [OUT / "jpegli/lib/jpegli/encode.cc", OUT / "highway/hwy/targets.cc",
               OUT / "turbo/jpeglib.h", OUT / "turbo/jconfig.h.in"]
     missing = [str(p) for p in needed if not p.exists()]

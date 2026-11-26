@@ -45,6 +45,13 @@ impl Stored {
         }
     }
 
+    /// Forgets one value, saving at once when it was set.
+    pub fn remove(&mut self, key: &str) {
+        if self.0.remove(key).is_some() {
+            self.save();
+        }
+    }
+
     fn save(&self) {
         let Some(p) = path() else { return };
         if let Some(dir) = p.parent() {

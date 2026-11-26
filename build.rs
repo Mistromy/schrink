@@ -3,6 +3,7 @@
 use std::{
     env, fs,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 const JXL_DLLS: [&str; 6] = [
@@ -13,6 +14,51 @@ const JXL_DLLS: [&str; 6] = [
     "brotlidec.dll",
     "brotlienc.dll",
 ];
+
+/// The Visual C++ runtime that the exe and the codec DLLs use. Shipped next to the exe
+/// (Microsoft allows this), so Schrink starts on PCs without the Visual C++ Redistributable.
+/// msvcp140.dll needs vcruntime140_1.dll (C++ exception handling on x64), even though nothing
+/// else imports it.
+const VC_DLLS: [&str; 3] = ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"];
+
+/// The x64 runtime DLLs from the newest Visual Studio redistributable folder.
+fn vc_runtime() -> Result<Vec<PathBuf>, String> {
+    let program_files = env::var_os("ProgramFiles(x86)").ok_or("ProgramFiles(x86) not set")?;
+    let vswhere = Path::new(&program_files).join(r"Microsoft Visual Studio\Installer\vswhere.exe");
+    let found = Command::new(&vswhere)
+        .args(["-latest", "-products", "*", "-property", "installationPath"])
+        .output()
+        .map_err(|e| format!("vswhere: {e}"))?;
+    let vs = PathBuf::from(String::from_utf8_lossy(&found.stdout).trim());
+    let redist = vs.join(r"VC\Redist\MSVC");
+    let version = |p: &Path| -> Vec<u32> {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        name.split('.').map(|n| n.parse().unwrap_or(0)).collect()
+    };
+    let mut versions: Vec<PathBuf> = fs::read_dir(&redist)
+        .map_err(|e| format!("{}: {e}", redist.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    versions.sort_by_key(|p| version(p));
+    for dir in versions.iter().rev() {
+        let Ok(entries) = fs::read_dir(dir.join("x64")) else {
+            continue;
+        };
+        let crt = entries.flatten().map(|e| e.path()).find(|p| {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            name.starts_with("Microsoft.VC") && name.ends_with(".CRT")
+        });
+        if let Some(crt) = crt {
+            let dlls: Vec<PathBuf> = VC_DLLS.iter().map(|d| crt.join(d)).collect();
+            if dlls.iter().all(|d| d.exists()) {
+                return Ok(dlls);
+            }
+        }
+    }
+    Err(format!("no x64 runtime under {}", redist.display()))
+}
 
 fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -93,6 +139,18 @@ fn main() {
     let mut dlls: Vec<PathBuf> = JXL_DLLS.iter().map(|d| jxl.join("bin").join(d)).collect();
     if let Ok(entries) = fs::read_dir(avif.join("bin")) {
         dlls.extend(entries.flatten().map(|e| e.path()));
+    }
+    // The licenses travel with the exe, so the build folder is a complete release.
+    for text in ["LICENSE.txt", "THIRD_PARTY_LICENSES.txt"] {
+        println!("cargo:rerun-if-changed={text}");
+        dlls.push(root.join(text));
+    }
+    match vc_runtime() {
+        Ok(runtime) => dlls.extend(runtime),
+        Err(e) => println!(
+            "cargo:warning=Visual C++ runtime DLLs not found ({e}); the exe still runs where the \
+             Visual C++ Redistributable is installed"
+        ),
     }
     for dll in dlls {
         let Some(name) = dll.file_name() else {

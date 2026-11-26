@@ -4,6 +4,7 @@ description = "Image compression with side-by-side comparison"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 # Without the screen-reader bridge.
@@ -39,4 +40,7 @@ winresource = "0.1.34"
 
 [profile.release]
 lto = "thin"
-strip = true
+# Function names and lines go into target/release/schrink.pdb, not the exe. Keep that file for
+# each release (do not ship it): it turns the addresses in a crash log back into code lines.
+debug = "line-tables-only"
+strip = "none"

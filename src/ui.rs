@@ -857,6 +857,15 @@ impl App {
                     .on_hover_text("Shown next to the times, after the image. For a whole image over 16 MP, only when you ask.");
                 ui.separator();
                 ui.weak("Right-click a setting to reset it. Ctrl+Z undoes, Ctrl+Y redoes.");
+                ui.horizontal(|ui| {
+                    ui.weak("Schrink is free software (GPL-3.0-or-later).");
+                    let open = ui.button("Licenses").on_hover_text(
+                        "The licenses of Schrink and of every library inside it",
+                    );
+                    if open.clicked() {
+                        open_licenses();
+                    }
+                });
                 ui.separator();
                 let secs = |d: Duration| format!("{:.2} s", d.as_secs_f32());
                 let load = startup.load.map_or("?".to_owned(), secs);
@@ -1292,6 +1301,16 @@ fn save(src: Option<&Source>, side: &mut Side, dest: Destination) {
             side.saved = name.map(|n| (dest, n));
         }
         Err(e) => side.error = Some(format!("could not save: {e}")),
+    }
+}
+
+/// Opens the third-party licenses, which sit next to the exe, in the default text editor.
+fn open_licenses() {
+    let file = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("THIRD_PARTY_LICENSES.txt")));
+    if let Some(file) = file.filter(|f| f.exists()) {
+        let _ = std::process::Command::new("explorer").arg(file).spawn();
     }
 }
 

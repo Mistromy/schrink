@@ -2,3 +2,6 @@
 /codecs
 __pycache__/
 /docs
+/release
+.exe
+.dll

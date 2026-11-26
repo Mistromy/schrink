@@ -3,6 +3,7 @@
 mod codec;
 mod config;
 mod controls;
+mod crash;
 mod gpu_test;
 mod help;
 mod pixels;
@@ -14,6 +15,14 @@ use eframe::{egui, egui_wgpu, wgpu};
 use std::time::Instant;
 
 fn main() -> eframe::Result {
+    crash::install();
+    // Set SCHRINK_CRASH_TEST to "panic" or "native" to check the crash report on a PC.
+    match std::env::var("SCHRINK_CRASH_TEST").as_deref() {
+        Ok("panic") => panic!("crash test requested"),
+        // SAFETY: deliberately not safe: writes to address 0 to cause a real crash.
+        Ok("native") => unsafe { std::ptr::null_mut::<u8>().write_volatile(1) },
+        _ => {}
+    }
     let started = Instant::now();
     let load = config::process_age();
     let stored = config::Stored::load();
@@ -52,7 +61,7 @@ fn main() -> eframe::Result {
         wgpu_options: gpu,
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Schrink",
         options,
         Box::new(move |cc| {
@@ -63,5 +72,13 @@ fn main() -> eframe::Result {
             };
             Ok(Box::new(ui::App::new(cc, stored, startup)?))
         }),
-    )
+    );
+    if let Err(e) = &result {
+        // The saved graphics API may no longer work (new GPU or driver): start fresh next time.
+        let mut stored = config::Stored::load();
+        stored.remove("backend");
+        stored.remove("gpu_results");
+        crash::startup_failed(e);
+    }
+    result
 }
