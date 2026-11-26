@@ -19,6 +19,14 @@ fn main() {
     let jxl = root.join("codecs/x64-windows");
     let avif = root.join("codecs/avif");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/logo.ico");
+
+    // The icon inside the exe, which Explorer, shortcuts and pinned taskbar buttons show.
+    let mut resource = winresource::WindowsResource::new();
+    resource.set_icon("assets/logo.ico");
+    resource
+        .compile()
+        .expect("could not add the icon to the exe (needs the Windows SDK's rc.exe)");
     println!("cargo:rerun-if-changed=shim");
     println!("cargo:rerun-if-changed=codecs");
 

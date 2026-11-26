@@ -31,10 +31,24 @@ fn main() -> eframe::Result {
             setup.instance_descriptor.backends = backends;
         }
     }
+    // Queue one frame instead of egui's default two, so what is dragged stays one frame
+    // closer to the mouse.
+    gpu.surface = egui_wgpu::SurfaceConfig::LOW_LATENCY;
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1280.0, 800.0])
+        .with_drag_and_drop(true);
+    // The title bar and Alt+Tab icon; the largest size in the .ico.
+    let icon = include_bytes!("../assets/logo.ico");
+    if let Ok(image) = image::load_from_memory_with_format(icon, image::ImageFormat::Ico) {
+        let rgba = image.to_rgba8();
+        viewport = viewport.with_icon(egui::IconData {
+            width: rgba.width(),
+            height: rgba.height(),
+            rgba: rgba.into_raw(),
+        });
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
-            .with_drag_and_drop(true),
+        viewport,
         wgpu_options: gpu,
         ..Default::default()
     };
