@@ -15,40 +15,112 @@ pub struct Measured {
     pub frame: Option<Duration>,
 }
 
-const CANDIDATES: [wgpu::Backends; 3] = [
-    wgpu::Backends::VULKAN,
-    wgpu::Backends::DX12,
-    wgpu::Backends::GL,
+/// Started as `schrink.exe --gpu-test <api>`: tests one API and prints the result.
+pub const CHILD_FLAG: &str = "--gpu-test";
+
+const APIS: [(wgpu::Backends, wgpu::Backend, &str); 3] = [
+    (wgpu::Backends::VULKAN, wgpu::Backend::Vulkan, "vulkan"),
+    (wgpu::Backends::DX12, wgpu::Backend::Dx12, "dx12"),
+    (wgpu::Backends::GL, wgpu::Backend::Gl, "gl"),
 ];
 
-/// Tests every API, one after another. Takes a second or two; run it off the UI thread.
+/// Tests every API, each in its own short-lived copy of Schrink: a graphics driver that
+/// crashes (some Intel Vulkan drivers do) then only ends that copy, and that API is
+/// reported as crashed. Takes a few seconds; run it off the UI thread.
 pub fn run() -> Vec<Measured> {
-    CANDIDATES
-        .iter()
-        .zip([
-            wgpu::Backend::Vulkan,
-            wgpu::Backend::Dx12,
-            wgpu::Backend::Gl,
-        ])
-        .map(|(&backends, backend)| match measure(backends) {
-            Ok((detail, start, frame)) => Measured {
-                backend,
-                detail,
-                start: Some(start),
-                frame: Some(frame),
-            },
-            Err(e) => Measured {
-                backend,
-                detail: e,
-                start: None,
-                frame: None,
-            },
+    let exe = std::env::current_exe();
+    APIS.iter()
+        .map(|&(_, backend, name)| {
+            let result = match &exe {
+                Ok(exe) => run_copy(exe, name),
+                Err(e) => Err(e.to_string()),
+            };
+            match result {
+                Ok((detail, start, frame)) => Measured {
+                    backend,
+                    detail,
+                    start: Some(start),
+                    frame: Some(frame),
+                },
+                Err(e) => Measured {
+                    backend,
+                    detail: e,
+                    start: None,
+                    frame: None,
+                },
+            }
         })
         .collect()
 }
 
-/// The fastest working API. Frame time decides; when two are within 15%, the one that
-/// starts sooner wins.
+fn run_copy(exe: &std::path::Path, name: &str) -> Result<(String, Duration, Duration), String> {
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+    };
+    let mut copy = Command::new(exe)
+        .args([CHILD_FLAG, name])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let started = Instant::now();
+    let status = loop {
+        match copy.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => break status,
+            None if started.elapsed() > Duration::from_secs(30) => {
+                let _ = copy.kill();
+                return Err("did not finish".into());
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let mut out = String::new();
+    if let Some(mut stdout) = copy.stdout.take() {
+        let _ = stdout.read_to_string(&mut out);
+    }
+    let fields: Vec<&str> = out.trim().splitn(4, '\t').collect();
+    match fields.as_slice() {
+        ["ok", start, frame, detail] => {
+            let start = Duration::from_micros(start.parse().unwrap_or(0));
+            let frame = Duration::from_nanos(frame.parse().unwrap_or(0));
+            Ok((detail.to_string(), start, frame))
+        }
+        ["fail", reason, ..] => Err(reason.to_string()),
+        _ if !status.success() => Err("crashed in the graphics driver".into()),
+        _ => Err("no result".into()),
+    }
+}
+
+/// In the copy: tests one API and prints "ok, start µs, frame ns, card" or "fail, reason".
+pub fn child(name: &str) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetErrorMode(mode: u32) -> u32;
+    }
+    // A crash here must not open Windows' "stopped working" box: the parent notices it.
+    const NO_ERROR_BOXES: u32 = 0x0001 | 0x0002 | 0x8000;
+    // SAFETY: only changes how this process reports errors.
+    unsafe { SetErrorMode(NO_ERROR_BOXES) };
+    let Some(&(backends, ..)) = APIS.iter().find(|a| a.2 == name) else {
+        return;
+    };
+    // SCHRINK_CRASH_TEST=gpu-vulkan (or -dx12, -gl) fakes a driver crash, for testing.
+    if std::env::var("SCHRINK_CRASH_TEST").is_ok_and(|v| v == format!("gpu-{name}")) {
+        // SAFETY: deliberately not safe: writes to address 0 to crash this copy.
+        unsafe { std::ptr::null_mut::<u8>().write_volatile(1) };
+    }
+    let line = match measure(backends) {
+        Ok((detail, start, frame)) => {
+            format!("ok\t{}\t{}\t{detail}", start.as_micros(), frame.as_nanos())
+        }
+        Err(e) => format!("fail\t{}", e.replace(['\t', '\n'], " ")),
+    };
+    println!("{line}");
+}
+
+/// The fastest working API. Frame time decides; when several are within 15%, Vulkan or
+/// DX12 before OpenGL (the least dependable on Windows), then the one that starts sooner.
 pub fn best(results: &[Measured]) -> Option<wgpu::Backend> {
     let working: Vec<_> = results.iter().filter(|m| m.frame.is_some()).collect();
     let fastest = working.iter().filter_map(|m| m.frame).min()?;
@@ -58,7 +130,7 @@ pub fn best(results: &[Measured]) -> Option<wgpu::Backend> {
             m.frame
                 .is_some_and(|f| f.as_secs_f64() <= fastest.as_secs_f64() * 1.15)
         })
-        .min_by_key(|m| m.start)
+        .min_by_key(|m| (m.backend == wgpu::Backend::Gl, m.start))
         .map(|m| m.backend)
 }
 

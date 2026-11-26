@@ -15,6 +15,12 @@ use eframe::{egui, egui_wgpu, wgpu};
 use std::time::Instant;
 
 fn main() -> eframe::Result {
+    // A copy of Schrink started only to test one graphics API, see gpu_test.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(gpu_test::CHILD_FLAG) {
+        gpu_test::child(args.get(2).map_or("", String::as_str));
+        return Ok(());
+    }
     crash::install();
     // Set SCHRINK_CRASH_TEST to "panic" or "native" to check the crash report on a PC.
     match std::env::var("SCHRINK_CRASH_TEST").as_deref() {
@@ -25,20 +31,16 @@ fn main() -> eframe::Result {
     }
     let started = Instant::now();
     let load = config::process_age();
-    let stored = config::Stored::load();
+    let mut stored = config::Stored::load();
     config::prioritise_this_thread();
 
     let mut gpu = egui_wgpu::WgpuConfiguration::default();
-    // The first run starts with wgpu's own choice and tests Vulkan, DX12 and OpenGL in the
-    // background; later runs start only the fastest. WGPU_BACKEND still overrides.
+    // WGPU_BACKEND still overrides.
+    let backend = choose_backend(&mut stored);
     if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut gpu.wgpu_setup
         && wgpu::Backends::from_env().is_none()
-        && let Some(name) = stored.get_str("backend")
     {
-        let backends = wgpu::Backends::from_comma_list(name);
-        if !backends.is_empty() {
-            setup.instance_descriptor.backends = backends;
-        }
+        setup.instance_descriptor.backends = backend;
     }
     // Queue one frame instead of egui's default two, so what is dragged stays one frame
     // closer to the mouse.
@@ -74,11 +76,32 @@ fn main() -> eframe::Result {
         }),
     );
     if let Err(e) = &result {
-        // The saved graphics API may no longer work (new GPU or driver): start fresh next time.
-        let mut stored = config::Stored::load();
-        stored.remove("backend");
-        stored.remove("gpu_results");
+        // "starting" stays set, so the next start tries another graphics API.
         crash::startup_failed(e);
     }
     result
+}
+
+/// The graphics API to start with: the fastest one the background test found to work, or
+/// DX12, which is the most dependable on Windows. If the last start never drew its first
+/// frame (a crash in the graphics driver, for example), the other of DX12 and OpenGL.
+fn choose_backend(stored: &mut config::Stored) -> wgpu::Backends {
+    let saved = stored
+        .get_str("backend")
+        .map(wgpu::Backends::from_comma_list);
+    // DX12, with OpenGL as a fallback in the same start for PCs without DX12 (older GPUs).
+    let default = wgpu::Backends::DX12 | wgpu::Backends::GL;
+    let mut backend = saved.filter(|b| !b.is_empty()).unwrap_or(default);
+    if stored.get::<bool>("starting").unwrap_or(false) {
+        let (next, name) = if backend.contains(wgpu::Backends::DX12) {
+            (wgpu::Backends::GL, "gl")
+        } else {
+            (default, "dx12,gl")
+        };
+        backend = next;
+        stored.set("backend", name);
+    }
+    // Cleared once the first frame is drawn.
+    stored.set("starting", true);
+    backend
 }

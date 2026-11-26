@@ -163,8 +163,8 @@ fn module_of(address: *const c_void) -> String {
 pub fn startup_failed(error: &dyn std::fmt::Display) {
     report(
         &format!(
-            "Schrink could not start:\n\n{error}\n\nThe graphics setting was reset. Start Schrink \
-             again; if it fails again, please send the crash log."
+            "Schrink could not start:\n\n{error}\n\nIt will try another graphics API next time: \
+             start Schrink again. If it fails again, please send the crash log."
         ),
         &format!("Startup failed: {error}"),
     );
