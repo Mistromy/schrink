@@ -19,11 +19,29 @@ pub enum Subsampling {
     S420 = 3,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Encoder {
+    MozJpeg,
+    /// MozJPEG in its libjpeg-turbo compatible mode: much faster, larger files.
+    Turbo,
+    Jpegli,
+}
+
+/// Whether jpegli was compiled in (it needs fetch_jpegli.py).
+pub const HAS_JPEGLI: bool = cfg!(has_jpegli);
+
 #[derive(Clone, PartialEq)]
 pub struct Settings {
     pub quality: u8,
-    /// libjpeg-turbo behaviour: much faster, larger files.
-    pub fast: bool,
+    pub encoder: Encoder,
+    /// jpegli: code in the XYB colour space. Smaller, but needs colour management to show right.
+    pub xyb: bool,
+    /// jpegli: vary quantisation across the image.
+    pub adaptive: bool,
+    /// jpegli: 0 sequential, 1 or 2 progressive.
+    pub progressive_level: u8,
+    /// jpegli: standard Annex K tables instead of its own.
+    pub standard_tables: bool,
     pub progressive: bool,
     pub optimize_coding: bool,
     pub arithmetic: bool,
@@ -38,6 +56,10 @@ pub struct Settings {
     pub trellis_loops: u8,
     pub deringing: bool,
     pub subsampling: Subsampling,
+    /// None: same as quality.
+    pub chroma_quality: Option<u8>,
+    /// Keep quantisation tables 8-bit, for old or strict decoders.
+    pub force_baseline: bool,
 }
 
 impl Default for Settings {
@@ -45,7 +67,15 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             quality: 75,
-            fast: false,
+            encoder: if HAS_JPEGLI {
+                Encoder::Jpegli
+            } else {
+                Encoder::MozJpeg
+            },
+            xyb: false,
+            adaptive: true,
+            progressive_level: 2,
+            standard_tables: false,
             progressive: true,
             optimize_coding: true,
             arithmetic: false,
@@ -60,6 +90,8 @@ impl Default for Settings {
             trellis_loops: 1,
             deringing: true,
             subsampling: Subsampling::Auto,
+            chroma_quality: None,
+            force_baseline: false,
         }
     }
 }
@@ -82,6 +114,8 @@ struct Options {
     trellis_loops: c_int,
     deringing: c_int,
     subsampling: c_int,
+    chroma_quality: c_int,
+    force_baseline: c_int,
 }
 
 unsafe extern "C" {
@@ -100,12 +134,90 @@ unsafe extern "C" {
     fn shim_jpeg_free(buffer: *mut u8);
 }
 
+#[repr(C)]
+struct JpegliOptions {
+    quality: c_int,
+    xyb: c_int,
+    adaptive: c_int,
+    progressive_level: c_int,
+    standard_tables: c_int,
+    subsampling: c_int,
+    force_baseline: c_int,
+}
+
+#[cfg(has_jpegli)]
+unsafe extern "C" {
+    fn shim_jpegli_encode(
+        pixels: *const u8,
+        width: c_int,
+        height: c_int,
+        options: *const JpegliOptions,
+        icc: *const u8,
+        icc_len: c_uint,
+        out: *mut *mut u8,
+        out_len: *mut c_ulong,
+        message: *mut c_char,
+        message_len: c_int,
+    ) -> c_int;
+}
+
+fn encode_jpegli(img: &Image, rgb: &[u8], s: &Settings) -> Result<Vec<u8>, String> {
+    let o = JpegliOptions {
+        quality: s.quality as c_int,
+        xyb: s.xyb as c_int,
+        adaptive: s.adaptive as c_int,
+        progressive_level: if s.progressive {
+            s.progressive_level as c_int
+        } else {
+            0
+        },
+        standard_tables: s.standard_tables as c_int,
+        subsampling: s.subsampling as c_int,
+        force_baseline: s.force_baseline as c_int,
+    };
+    #[cfg(has_jpegli)]
+    {
+        let icc = img.icc.as_deref().unwrap_or(&[]);
+        let mut out = std::ptr::null_mut();
+        let mut out_len: c_ulong = 0;
+        let mut message = [0 as c_char; 200];
+        let r = unsafe {
+            shim_jpegli_encode(
+                rgb.as_ptr(),
+                img.width as c_int,
+                img.height as c_int,
+                &o,
+                icc.as_ptr(),
+                icc.len() as c_uint,
+                &mut out,
+                &mut out_len,
+                message.as_mut_ptr(),
+                message.len() as c_int,
+            )
+        };
+        if r != 0 || out.is_null() {
+            return Err(format!("jpegli: {}", super::c_message(&message)));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(out, out_len as usize) }.to_vec();
+        unsafe { shim_jpeg_free(out) };
+        Ok(bytes)
+    }
+    #[cfg(not(has_jpegli))]
+    {
+        let _ = (img, rgb, o);
+        Err("jpegli is not built in; run fetch_jpegli.py and rebuild".into())
+    }
+}
+
 pub fn encode(img: &Image, s: &Settings) -> Result<Vec<u8>, String> {
     // JPEG has no alpha: transparent areas become white.
     let rgb = img.to_rgb8_on_white();
+    if s.encoder == Encoder::Jpegli {
+        return encode_jpegli(img, &rgb, s);
+    }
     let o = Options {
         quality: s.quality as c_int,
-        fastest: s.fast as c_int,
+        fastest: (s.encoder == Encoder::Turbo) as c_int,
         progressive: s.progressive as c_int,
         optimize_coding: s.optimize_coding as c_int,
         arithmetic: s.arithmetic as c_int,
@@ -120,6 +232,8 @@ pub fn encode(img: &Image, s: &Settings) -> Result<Vec<u8>, String> {
         trellis_loops: s.trellis_loops as c_int,
         deringing: s.deringing as c_int,
         subsampling: s.subsampling as c_int,
+        chroma_quality: s.chroma_quality.map_or(-1, c_int::from),
+        force_baseline: s.force_baseline as c_int,
     };
     let icc = img.icc.as_deref().unwrap_or(&[]);
     let mut out = std::ptr::null_mut();

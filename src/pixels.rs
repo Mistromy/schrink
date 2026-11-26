@@ -128,6 +128,8 @@ pub struct Source {
     pub file_size: usize,
     /// Original bytes, kept only for JPEG input.
     pub jpeg: Option<Vec<u8>>,
+    /// A JPEG source with full colour resolution (4:4:4) or greyscale.
+    pub jpeg_444: bool,
     /// The detected format as an extension, for example ".png".
     pub kind: String,
     /// Facts about the file, one per line.
@@ -182,6 +184,9 @@ pub fn open(path: &Path, limit: u32, cancel: &Cancel) -> Result<Source, String> 
     Ok(Source {
         path: path.to_owned(),
         file_size,
+        jpeg_444: details
+            .iter()
+            .any(|d| d.starts_with("JPEG: 4:4:4") || d.starts_with("JPEG: greyscale")),
         jpeg: is_jpeg.then_some(bytes),
         kind,
         details,

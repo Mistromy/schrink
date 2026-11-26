@@ -19,10 +19,14 @@ pub enum Encoder {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tune {
-    Default = 0,
-    Psnr = 1,
-    Ssim = 2,
-    Iq = 3,
+    Default,
+    Iq,
+    Ssim,
+    Psnr,
+    /// SVT-AV1 only.
+    MsSsim,
+    /// SVT-AV1 only.
+    VisualQuality,
 }
 
 #[derive(Clone, PartialEq)]
@@ -39,7 +43,26 @@ pub struct Settings {
     pub tune: Tune,
     pub sharpness: u8,
     pub auto_tiling: bool,
+    pub tile_rows_log2: u8,
+    pub tile_cols_log2: u8,
     pub sharp_yuv: bool,
+    /// Film grain synthesis strength, 0 = off.
+    pub grain: u8,
+    /// Remove the source's own noise before encoding, when grain is on.
+    pub grain_denoise: bool,
+    pub quant_matrices: bool,
+    pub qm_min: u8,
+    pub qm_max: u8,
+    /// SVT-AV1 only.
+    pub variance_boost: bool,
+    pub variance_strength: u8,
+    pub variance_octile: u8,
+    /// libaom only.
+    pub chroma_deltaq: bool,
+    /// libaom only, -1 = encoder default.
+    pub aq_mode: i8,
+    /// Extra "key=value" lines, one per line, for the encoder in use.
+    pub extra: String,
 }
 
 impl Default for Settings {
@@ -55,7 +78,20 @@ impl Default for Settings {
             tune: Tune::Default,
             sharpness: 0,
             auto_tiling: true,
+            tile_rows_log2: 0,
+            tile_cols_log2: 0,
             sharp_yuv: false,
+            grain: 0,
+            grain_denoise: true,
+            quant_matrices: false,
+            qm_min: 8,
+            qm_max: 15,
+            variance_boost: false,
+            variance_strength: 2,
+            variance_octile: 6,
+            chroma_deltaq: false,
+            aq_mode: -1,
+            extra: String::new(),
         }
     }
 }
@@ -74,6 +110,71 @@ impl Settings {
             e => e,
         }
     }
+
+    /// The options sent to the encoder, one "key=value" per line.
+    pub fn encoder_options(&self) -> String {
+        let svt = self.resolved_encoder() == Encoder::Svt;
+        let mut o: Vec<String> = Vec::new();
+        let mut set = |k: &str, v: String| o.push(format!("{k}={v}"));
+        let tune = match (self.tune, svt) {
+            (Tune::Default, _) => None,
+            (Tune::VisualQuality, true) => Some("0"),
+            (Tune::Psnr, true) => Some("1"),
+            (Tune::Ssim, true) => Some("2"),
+            (Tune::Iq, true) => Some("3"),
+            (Tune::MsSsim, true) => Some("4"),
+            (Tune::Psnr, false) => Some("psnr"),
+            (Tune::Ssim, false) => Some("ssim"),
+            (Tune::Iq, false) => Some("iq"),
+            (_, false) => None,
+        };
+        if let Some(t) = tune {
+            set("tune", t.into());
+        }
+        if self.sharpness > 0 {
+            set("sharpness", self.sharpness.to_string());
+        }
+        if self.grain > 0 && !self.lossless {
+            if svt {
+                set("film-grain", self.grain.to_string());
+                set("film-grain-denoise", (self.grain_denoise as u8).to_string());
+            } else {
+                set("denoise-noise-level", self.grain.to_string());
+                set(
+                    "enable-dnl-denoising",
+                    (self.grain_denoise as u8).to_string(),
+                );
+            }
+        }
+        if self.quant_matrices && !self.lossless {
+            set("enable-qm", "1".into());
+            set("qm-min", self.qm_min.min(self.qm_max).to_string());
+            set("qm-max", self.qm_max.to_string());
+        }
+        if svt && self.variance_boost {
+            set("enable-variance-boost", "1".into());
+            set(
+                "variance-boost-strength",
+                self.variance_strength.to_string(),
+            );
+            set("variance-octile", self.variance_octile.to_string());
+        }
+        if !svt {
+            if self.chroma_deltaq {
+                set("enable-chroma-deltaq", "1".into());
+            }
+            if self.aq_mode >= 0 {
+                set("aq-mode", self.aq_mode.to_string());
+            }
+        }
+        for line in self.extra.lines() {
+            let line = line.trim();
+            if line.contains('=') {
+                o.push(line.to_owned());
+            }
+        }
+        o.join("\n")
+    }
 }
 
 #[repr(C)]
@@ -85,11 +186,12 @@ struct Options {
     subsampling: c_int,
     depth: c_int,
     encoder: c_int,
-    tune: c_int,
-    sharpness: c_int,
     auto_tiling: c_int,
+    tile_rows_log2: c_int,
+    tile_cols_log2: c_int,
     sharp_yuv: c_int,
     threads: c_int,
+    extra: *const c_char,
 }
 
 unsafe extern "C" {
@@ -124,6 +226,8 @@ unsafe extern "C" {
 }
 
 pub fn encode(img: &Image, s: &Settings, threads: usize) -> Result<Vec<u8>, String> {
+    let extra = std::ffi::CString::new(s.encoder_options())
+        .map_err(|_| "AVIF: encoder options contain a null character")?;
     let o = Options {
         quality: s.quality as c_int,
         quality_alpha: s.quality_alpha.map_or(-1, |q| q as c_int),
@@ -132,11 +236,12 @@ pub fn encode(img: &Image, s: &Settings, threads: usize) -> Result<Vec<u8>, Stri
         subsampling: s.subsampling as c_int,
         depth: s.depth as c_int,
         encoder: s.resolved_encoder() as c_int,
-        tune: s.tune as c_int,
-        sharpness: s.sharpness as c_int,
         auto_tiling: s.auto_tiling as c_int,
+        tile_rows_log2: s.tile_rows_log2 as c_int,
+        tile_cols_log2: s.tile_cols_log2 as c_int,
         sharp_yuv: s.sharp_yuv as c_int,
         threads: threads as c_int,
+        extra: extra.as_ptr(),
     };
     let icc = img.icc.as_deref().unwrap_or(&[]);
     let mut out = std::ptr::null_mut();

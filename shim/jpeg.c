@@ -25,6 +25,8 @@ typedef struct {
     int trellis_loops;
     int deringing;
     int subsampling;      /* 0 default, 1 4:4:4, 2 4:2:2, 3 4:2:0 */
+    int chroma_quality;   /* 0-100, -1 same as quality */
+    int force_baseline;   /* 8-bit quantisation tables, readable by every decoder */
 } shim_jpeg_options;
 
 struct shim_error {
@@ -97,7 +99,16 @@ int shim_jpeg_encode(const unsigned char *pixels, int width, int height,
         jpeg_c_set_int_param(&cinfo, JINT_TRELLIS_NUM_LOOPS, o->trellis_loops);
         jpeg_c_set_bool_param(&cinfo, JBOOLEAN_OVERSHOOT_DERINGING, o->deringing);
     }
-    jpeg_set_quality(&cinfo, o->quality, TRUE);
+    if (o->chroma_quality >= 0 && o->color_space == JCS_YCbCr) {
+        /* Build the tables at the chroma quality, keep the chroma table, then redo luma. */
+        JQUANT_TBL saved;
+        jpeg_set_quality(&cinfo, o->chroma_quality, o->force_baseline);
+        saved = *cinfo.quant_tbl_ptrs[1];
+        jpeg_set_quality(&cinfo, o->quality, o->force_baseline);
+        *cinfo.quant_tbl_ptrs[1] = saved;
+    } else {
+        jpeg_set_quality(&cinfo, o->quality, o->force_baseline);
+    }
     cinfo.optimize_coding = o->optimize_coding ? TRUE : FALSE;
     cinfo.smoothing_factor = o->smoothing;
     if (o->arithmetic) {

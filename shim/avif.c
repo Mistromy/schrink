@@ -12,11 +12,13 @@ typedef struct {
     int subsampling;    /* 0 4:4:4, 1 4:2:2, 2 4:2:0, 3 4:0:0 */
     int depth;          /* 8, 10, 12 */
     int encoder;        /* 0 auto, 1 SVT-AV1, 2 libaom */
-    int tune;           /* libaom only: 0 default, 1 psnr, 2 ssim, 3 iq */
-    int sharpness;      /* libaom only: 0-7 */
     int auto_tiling;
+    int tile_rows_log2;
+    int tile_cols_log2;
     int sharp_yuv;
     int threads;
+    /* Encoder options as "key=value" lines, passed to SVT-AV1 or libaom as they are. */
+    const char *extra;
 } shim_avif_options;
 
 static void set_message(char *message, int len, const char *text) {
@@ -34,7 +36,6 @@ int shim_avif_encode(const unsigned char *pixels, int width, int height, int cha
                      char *message, int message_len) {
     static const avifPixelFormat formats[] = {AVIF_PIXEL_FORMAT_YUV444, AVIF_PIXEL_FORMAT_YUV422,
                                               AVIF_PIXEL_FORMAT_YUV420, AVIF_PIXEL_FORMAT_YUV400};
-    static const char *tunes[] = {NULL, "psnr", "ssim", "iq"};
     avifResult r;
     avifRWData output = AVIF_DATA_EMPTY;
     avifRGBImage rgb;
@@ -81,16 +82,38 @@ int shim_avif_encode(const unsigned char *pixels, int width, int height, int cha
                             : o->quality_alpha < 0 ? o->quality
                                                    : o->quality_alpha;
     encoder->autoTiling = o->auto_tiling ? AVIF_TRUE : AVIF_FALSE;
+    encoder->tileRowsLog2 = o->tile_rows_log2;
+    encoder->tileColsLog2 = o->tile_cols_log2;
     encoder->codecChoice = o->encoder == 1   ? AVIF_CODEC_CHOICE_SVT
                            : o->encoder == 2 ? AVIF_CODEC_CHOICE_AOM
                                              : AVIF_CODEC_CHOICE_AUTO;
-    if (o->encoder == 2) {
-        char sharpness[4];
-        if (o->tune > 0 && o->tune < 4)
-            avifEncoderSetCodecSpecificOption(encoder, "tune", tunes[o->tune]);
-        sharpness[0] = (char)('0' + (o->sharpness & 7));
-        sharpness[1] = 0;
-        avifEncoderSetCodecSpecificOption(encoder, "sharpness", sharpness);
+    if (o->extra) {
+        /* One option per line. Bad names or values are reported by avifEncoderWrite. */
+        const char *line = o->extra;
+        while (*line) {
+            char key[128], value[256];
+            const char *end = strchr(line, '\n');
+            const char *eq = strchr(line, '=');
+            size_t len = end ? (size_t)(end - line) : strlen(line);
+            if (eq && (size_t)(eq - line) < len) {
+                size_t klen = (size_t)(eq - line), vlen = len - klen - 1;
+                if (klen < sizeof(key) && vlen < sizeof(value)) {
+                    memcpy(key, line, klen);
+                    key[klen] = 0;
+                    memcpy(value, eq + 1, vlen);
+                    value[vlen] = 0;
+                    r = avifEncoderSetCodecSpecificOption(encoder, key, value);
+                    if (r != AVIF_RESULT_OK) {
+                        set_message(message, message_len, avifResultToString(r));
+                        avifEncoderDestroy(encoder);
+                        avifImageDestroy(image);
+                        return 1;
+                    }
+                }
+            }
+            if (!end) break;
+            line = end + 1;
+        }
     }
 
     r = avifEncoderWrite(encoder, image, &output);

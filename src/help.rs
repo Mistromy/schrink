@@ -1,7 +1,8 @@
-//! Help that opens next to the pointer after resting on a setting's name.
-//! While it is open, the mouse wheel scrolls it, wherever the pointer is.
+//! Help that opens beside the settings panel after resting on a setting's name, so it never
+//! covers the settings. While it is open, the mouse wheel scrolls it from where you are.
 use eframe::egui::{
-    self, Area, Frame, Id, Order, Pos2, Rect, Response, ScrollArea, scroll_area::ScrollSource, vec2,
+    self, Align2, Area, Frame, Id, Order, Pos2, Rect, Response, ScrollArea, pos2,
+    scroll_area::ScrollSource,
 };
 
 /// Set from the Settings window.
@@ -9,6 +10,8 @@ use eframe::egui::{
 pub struct Config {
     pub enabled: bool,
     pub delay: f32,
+    /// Width of the settings panels, to place the help just outside them.
+    pub panel_width: f32,
 }
 
 impl Default for Config {
@@ -16,6 +19,7 @@ impl Default for Config {
         Self {
             enabled: true,
             delay: 1.0,
+            panel_width: 310.0,
         }
     }
 }
@@ -31,6 +35,8 @@ struct State {
     /// Where the popup is, once open.
     popup: Option<Rect>,
     at: Pos2,
+    /// The setting is in the right-hand panel, so the help opens to its left.
+    right: bool,
     scroll: f32,
     max_scroll: f32,
 }
@@ -60,6 +66,7 @@ pub fn attach(resp: &Response, text: &str) {
             since: now,
             popup: None,
             at: Pos2::ZERO,
+            right: true,
             scroll: 0.0,
             max_scroll: 0.0,
         },
@@ -82,23 +89,36 @@ pub fn attach(resp: &Response, text: &str) {
         return;
     }
     if state.popup.is_none() {
-        state.at = pointer.unwrap_or(resp.rect.left_bottom()) + vec2(14.0, 18.0);
+        let screen = ctx.content_rect();
+        state.right = resp.rect.center().x > screen.center().x;
+        let x = if state.right {
+            screen.right() - config.panel_width - 8.0
+        } else {
+            screen.left() + config.panel_width + 8.0
+        };
+        state.at = pos2(x, resp.rect.top() - 8.0);
     }
 
     // Taken before the settings panel would use it to scroll itself.
     let wheel = ctx.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
     state.scroll = (state.scroll - wheel).clamp(0.0, state.max_scroll);
 
-    let max_height = ctx.content_rect().height() * 0.6;
+    let max_height = ctx.content_rect().height() - 40.0;
+    let pivot = if state.right {
+        Align2::RIGHT_TOP
+    } else {
+        Align2::LEFT_TOP
+    };
     let area = Area::new(Id::unique("help_popup"))
         .order(Order::Tooltip)
+        .pivot(pivot)
         .fixed_pos(state.at)
         .constrain(true)
         .interactable(false)
         .show(ctx, |ui| {
             Frame::popup(ui.style())
                 .show(ui, |ui| {
-                    ui.set_width(340.0);
+                    ui.set_width(300.0);
                     let out = ScrollArea::vertical()
                         .max_height(max_height)
                         .vertical_scroll_offset(state.scroll)
@@ -149,7 +169,7 @@ starts to notice differences when flipping between original and result.
 
 Rough guide: 90+ for archiving, 75-85 for the web, below 60 for thumbnails.
 
-100 means mathematically lossless. Quality hardly changes encoding time; effort does.";
+For exact pixels, choose Lossless in the menu instead. Quality hardly changes encoding time; effort does.";
 
 pub const EFFORT: &str = "\
 How long the encoder searches for a smaller file. It does not set the quality, though lossy \
@@ -338,17 +358,15 @@ coloured areas, such as red text on blue, from turning muddy or dark.
 
 Only affects 4:2:0. If the AVIF library was built without it, encoding reports an error.";
 
-pub const AVIF_TUNE: &str = "\
-What libaom optimises for.
+pub const AVIF_TUNE: &str = "What the encoder optimises for.
 
 IQ: tuned against modern perceptual metrics for still images. Usually the best looking.
 SSIM: structural similarity.
 PSNR: plain pixel error; tends to look blurrier.
-Default: libaom's default.";
+MS-SSIM and Visual quality: SVT-AV1 only.
+Default: the encoder's own choice.";
 
-pub const AVIF_SHARPNESS: &str = "\
-libaom loop filter sharpness, 0-7. Higher keeps more edge detail and filters block edges less. \
-Can help with text and fine lines; may leave more artifacts.";
+pub const AVIF_SHARPNESS: &str = "0-7. Higher keeps more edge detail and filters block edges less, in both SVT-AV1 and libaom. Can help with text and fine lines; may leave more artifacts.";
 
 pub const AVIF_TILING: &str = "\
 Splits large images into tiles that can be encoded and decoded in parallel. Slightly larger files \
@@ -413,13 +431,6 @@ Raise passes for better accuracy. 0 is off.";
 pub const JPEG_QUALITY: &str = "\
 1-100, higher keeps more detail. 75-85 is a typical web range. Above 95 files grow quickly for \
 little visible gain.";
-
-pub const JPEG_FAST: &str = "\
-Uses libjpeg-turbo's standard behaviour instead of MozJPEG's extra optimisations: standard tables, \
-no trellis, no scan optimisation. Several times faster, with larger files at the same quality \
-setting.
-
-Greys out the MozJPEG-only settings.";
 
 pub const JPEG_PROGRESSIVE: &str = "\
 Stores the image in passes, so a blurry version can be shown first while loading. With MozJPEG it \
@@ -493,3 +504,127 @@ larger and is rarely worth it today.";
 pub const PNG_ZOPFLI: &str = "\
 Uses the Zopfli compressor for the final step. Typically a few percent smaller than the normal \
 compressor, but many times slower. Best combined with a high effort level, for final exports.";
+
+pub const AVIF_GRAIN: &str = "\
+Film grain synthesis, 0-50. The encoder measures the image's noise, removes it before encoding, \
+and stores a small description of it. The decoder then adds similar grain back on top.
+
+Grainy photos compress far better this way, because real noise is very expensive to store. \
+The grain is not the original grain, so Difference mode will show it.
+
+SVT-AV1: its film-grain level. libaom: its denoise-noise-level. Higher means stronger denoising \
+and grain.";
+
+pub const AVIF_GRAIN_DENOISE: &str = "\
+On: the source is denoised before encoding, and the synthesised grain replaces its noise. \
+The usual choice.
+
+Off: the source keeps its own noise and the synthetic grain is added on top. Rarely useful.";
+
+pub const AVIF_QM: &str = "\
+Quantisation matrices: reduce fine high-frequency detail more than coarse detail, roughly matching \
+what the eye notices. Often a free gain at medium and high quality.
+
+Min and max (0-15) set the range of matrices the encoder may use. Lower values weight frequencies \
+more strongly; 15 is flat, the same as matrices off.";
+
+pub const AVIF_VARIANCE_BOOST: &str = "\
+SVT-AV1 only. Gives extra quality to flat, low-contrast areas, such as skies and skin, which \
+otherwise tend to get blocky or smeared.
+
+Strength 1-4: how much extra quality. Octile 1-8: how much of a block has to be flat to count; \
+lower values boost more areas.";
+
+pub const AVIF_CHROMA_DELTAQ: &str = "\
+libaom only. Lets the encoder give the colour channels a different quality from brightness. Can \
+improve colour accuracy, especially with 4:4:4.";
+
+pub const AVIF_AQ: &str = "\
+libaom only. Adaptive quantisation: varies quality across the image.
+
+Off: the same everywhere. Variance: more quality for flat areas. Complexity: based on how hard a \
+block is to code. Cyclic refresh: meant for video. Default lets libavif and libaom decide.";
+
+pub const AVIF_EXTRA: &str = "\
+Any further option of the encoder in use, one key=value per line. They are passed on unchanged, \
+so they also override the settings above.
+
+SVT-AV1: its parameter names, such as enable-cdef=0, enable-restoration=0, luminance-qp-bias=20, \
+ac-bias=1.0.
+libaom: aomenc option names without the dashes in front, such as deltaq-mode=3, \
+enable-cdef=0, tune-content=screen.
+
+An unknown option makes encoding fail with a message, so mistakes are not silent.";
+
+pub const WEBP_LOW_MEMORY: &str = "\
+Uses less memory while encoding, at the cost of speed. Only useful for very large images.";
+
+pub const WEBP_HINT: &str = "\
+Tells the encoder what kind of image it is, which adjusts some internal choices.
+
+Photo: outdoor photographs, natural light.
+Picture: indoor photographs, portraits.
+Graphic: drawings, charts, screenshots.";
+
+pub const WEBP_PREPROCESSING: &str = "\
+Changes applied before encoding.
+
+Segment smoothing: smooths areas within each segment, which can help noisy images.
+Dithering: adds a little random noise, which can hide banding in smooth gradients.";
+
+pub const WEBP_QRANGE: &str = "\
+Limits the range of quality the encoder may use internally, 0-100. Mainly useful together with a \
+target size or PSNR, to stop it from going too low or too high.";
+
+pub const WEBP_EMULATE_JPEG: &str = "\
+Remaps the quality scale so that a given quality gives roughly the file size JPEG would give at \
+that quality, usually with less visible loss. Useful when replacing JPEGs at a familiar setting.";
+
+pub const JPEG_CHROMA_QUALITY: &str = "\
+Gives the colour channels their own quality, separate from brightness. The eye notices colour \
+loss less than brightness loss, so a lower chroma quality saves space with little visible cost. \
+Squoosh offers the same.";
+
+pub const JPEG_BASELINE: &str = "\
+Keeps the quantisation tables within 8 bits. At low quality, roughly below 25, tables otherwise \
+need 16-bit values, which some old or strict decoders refuse. Slightly limits how low quality \
+can go.";
+
+pub const JPEG_ENCODER: &str = "\
+MozJPEG: libjpeg-turbo plus extra searches (trellis quantisation, tuned tables, scan \
+optimisation). Smaller files, slower. What Squoosh uses.
+
+jpegli: Google's JPEG encoder from the JPEG XL team. It brings JPEG XL ideas such as adaptive \
+quantisation to plain JPEG, and is typically smaller than MozJPEG at the same visual quality, \
+especially at high quality. Fast. Needs fetch_jpegli.py.
+
+libjpeg-turbo: the standard behaviour. Fastest, largest files.
+
+All three write ordinary JPEG files that open everywhere: they are encoders, not formats.";
+
+pub const JPEGLI_XYB: &str = "\
+Stores the image in XYB, the colour space JPEG XL uses, with an ICC profile describing it. Often \
+noticeably smaller at the same quality.
+
+But programs that ignore colour profiles show it with wrong, washed-out colours. Only use it where \
+you know the viewer is colour managed, such as current browsers.";
+
+pub const JPEGLI_ADAPTIVE: &str = "\
+Varies quantisation across the image: more precision where the eye would notice errors, less in \
+busy texture. jpegli's main advantage; leave on unless comparing.";
+
+pub const JPEGLI_TABLES: &str = "\
+Uses the standard JPEG tables (Annex K) instead of jpegli's own. Mainly for comparison; jpegli's \
+tables are tuned to its quality scale.";
+
+pub const JPEGLI_PROGRESSIVE: &str = "\
+1: a simple progressive layout. 2: more scans, usually slightly smaller and smoother while \
+loading. jpegli's default is 2.";
+
+pub const TARGET: &str = "Quality: you set the quality yourself.
+Target size: the highest quality whose file fits in this many kB. For upload limits and page budgets.
+Target score: the smallest file whose SSIMULACRA2 score reaches this value. For the same visual quality across different images.
+
+The targets only move the quality setting; everything else stays as you set it. The quality they settle on shows in grey brackets after the mode, and switching back to Quality keeps it.
+
+A target encodes several times, adjusting the quality from the previous results, and usually settles in 3 to 6 encodes, so it takes that many times longer than one encode. Cancel works as usual.";

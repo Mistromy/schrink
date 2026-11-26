@@ -3,11 +3,15 @@ struct Params {
     offset: vec2<f32>,  // image corner inside the viewport, points
     image: vec2<f32>,   // image size, pixels
     scale: f32,         // points per image pixel
-    split: f32,         // split position, points
+    split: f32,         // split position along the split axis, points
     mode: f32,          // 0 split, 1 original, 2 result, 3 difference
     gain: f32,
     ppp: f32,           // screen pixels per point
-    unused: f32,
+    axis: f32,          // 0: left/right split, 1: top/bottom
+    line: f32,          // half width of the split line, points; 0 hides it
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
 };
 
 @group(0) @binding(0) var<uniform> p: Params;
@@ -29,16 +33,21 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
     return out;
 }
 
-// Texel-exact when enlarged, 4x4 averaged when shrunk.
+// Each texture is sampled on its own pixel grid, so a resized result shows its own
+// pixels when enlarged instead of a blurry stretch. 4x4 averaged when shrunk.
 fn fetch(t: texture_2d<f32>, px: vec2<f32>, shrink: f32) -> vec4<f32> {
-    if (shrink <= 1.0) {
-        return textureSampleLevel(t, samp, (floor(px) + 0.5) / p.image, 0.0);
+    let dims = vec2<f32>(textureDimensions(t));
+    let ratio = dims / p.image;
+    let tp = px * ratio;
+    let s = shrink * ratio.x;
+    if (s <= 1.0) {
+        return textureSampleLevel(t, samp, (floor(tp) + 0.5) / dims, 0.0);
     }
     var sum = vec4<f32>(0.0);
     for (var y = 0; y < 4; y++) {
         for (var x = 0; x < 4; x++) {
-            let o = (vec2<f32>(f32(x), f32(y)) - 1.5) * 0.25 * shrink;
-            sum += textureSampleLevel(t, samp, (px + o) / p.image, 0.0);
+            let o = (vec2<f32>(f32(x), f32(y)) - 1.5) * 0.25 * s;
+            sum += textureSampleLevel(t, samp, (tp + o) / dims, 0.0);
         }
     }
     return sum / 16.0;
@@ -61,8 +70,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var c = b;
     if (p.mode < 0.5) {
-        c = select(b, a, pt.x < p.split);
-        if (abs(pt.x - p.split) < 1.0) {
+        let along = select(pt.x, pt.y, p.axis > 0.5);
+        c = select(b, a, along < p.split);
+        if (abs(along - p.split) < p.line) {
             c = vec3<f32>(1.0);
         }
     } else if (p.mode < 1.5) {

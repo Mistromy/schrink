@@ -4,11 +4,22 @@ pub mod jpeg;
 pub mod jxl;
 mod jxl_sys;
 pub mod png;
+pub mod score;
 pub mod webp;
 
 use crate::pixels::{self, Image};
 use jxl::Cancel;
 use std::ffi::c_char;
+
+/// What an encode should aim for, by searching the quality.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Target {
+    Off,
+    /// File size in kB.
+    Size(f32),
+    /// SSIMULACRA2 score.
+    Score(f32),
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Format {
@@ -21,9 +32,9 @@ pub enum Format {
 
 impl Format {
     pub const ALL: [Format; 5] = [
-        Format::Jxl,
-        Format::Avif,
         Format::Webp,
+        Format::Avif,
+        Format::Jxl,
         Format::Jpeg,
         Format::Png,
     ];
@@ -56,6 +67,9 @@ pub struct Settings {
     pub format: Format,
     /// 0 = automatic.
     pub threads: usize,
+    pub target: Target,
+    /// Compute the SSIMULACRA2 score of the result.
+    pub measure: bool,
     pub jxl: jxl::Settings,
     pub avif: avif::Settings,
     pub webp: webp::Settings,
@@ -66,8 +80,10 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            format: Format::Jxl,
+            format: Format::Webp,
             threads: 0,
+            target: Target::Off,
+            measure: true,
             jxl: jxl::Settings::default(),
             avif: avif::Settings::default(),
             webp: webp::Settings::default(),
@@ -120,7 +136,11 @@ impl Settings {
             }
             Format::Jpeg => {
                 let s = &self.jpeg;
-                let mode = if s.fast { "fast" } else { "mozjpeg" };
+                let mode = match s.encoder {
+                    jpeg::Encoder::MozJpeg => "mozjpeg",
+                    jpeg::Encoder::Turbo => "turbo",
+                    jpeg::Encoder::Jpegli => "jpegli",
+                };
                 format!(".jpg q{} · {mode}", s.quality)
             }
             Format::Png => {
@@ -133,6 +153,57 @@ impl Settings {
                 format!(".png o{}{colors}", s.level)
             }
         }
+    }
+}
+
+impl Settings {
+    /// The quality setting a target search can move, with its range. None when the
+    /// current mode has no such setting (lossless, JPEG recompression, PNG).
+    pub fn quality_knob(&self, jpeg: Option<&[u8]>) -> Option<(f32, f32, f32)> {
+        match self.format {
+            Format::Jxl if !self.recompresses(jpeg) && !self.jxl.is_lossless() => {
+                Some((self.jxl.quality.min(99.0), 5.0, 99.0))
+            }
+            Format::Avif if !self.avif.lossless => Some((self.avif.quality as f32, 0.0, 99.0)),
+            Format::Webp if !self.webp.lossless => Some((self.webp.quality, 0.0, 100.0)),
+            Format::Jpeg => Some((self.jpeg.quality as f32, 1.0, 100.0)),
+            _ => None,
+        }
+    }
+
+    /// What the encoder actually works with: Auto choices with a known outcome resolved,
+    /// and the other formats' settings left out. Two settings with the same `effective`
+    /// give the same file, so switching between them needs no new encode.
+    /// `jpeg_444` as in `controls::format_ui`.
+    pub fn effective(&self, jpeg_444: Option<bool>) -> Settings {
+        let mut e = Settings {
+            format: self.format,
+            threads: self.threads,
+            target: self.target,
+            measure: self.measure,
+            ..Settings::default()
+        };
+        match self.format {
+            Format::Jxl => e.jxl = self.jxl.effective(jpeg_444),
+            Format::Avif => e.avif = self.avif.clone(),
+            Format::Webp => e.webp = self.webp.clone(),
+            Format::Jpeg => e.jpeg = self.jpeg.clone(),
+            Format::Png => e.png = self.png.clone(),
+        }
+        e
+    }
+
+    /// Copy with the quality set to `q`.
+    pub fn with_quality(&self, q: f32) -> Settings {
+        let mut s = self.clone();
+        match s.format {
+            Format::Jxl => s.jxl.quality = q.round(),
+            Format::Avif => s.avif.quality = q.round() as u8,
+            Format::Webp => s.webp.quality = q.round(),
+            Format::Jpeg => s.jpeg.quality = q.round() as u8,
+            Format::Png => {}
+        }
+        s
     }
 }
 

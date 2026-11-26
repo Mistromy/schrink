@@ -42,7 +42,7 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            recompress_jpeg: false,
+            recompress_jpeg: true,
             lossless: false,
             quality: 80.0,
             effort: 5,
@@ -57,6 +57,56 @@ impl Default for Settings {
             lf_smoothing: -1,
             brotli: -1,
         }
+    }
+}
+
+impl Settings {
+    /// Quality as libjxl's distance.
+    pub fn distance(&self) -> f32 {
+        unsafe { JxlEncoderDistanceFromQuality(self.quality) }
+    }
+
+    /// With Auto replaced by what libjxl would choose, where that is known.
+    /// `jpeg_444` is Some when the source is a JPEG that can be recompressed.
+    pub fn effective(&self, jpeg_444: Option<bool>) -> Settings {
+        let mut e = self.clone();
+        let recompress = jpeg_444.is_some() && self.recompress_jpeg;
+        if recompress || self.is_lossless() {
+            // The rules below are for lossy encoding only.
+            if let Some(on) = jpeg_444.filter(|_| recompress && e.lf_smoothing < 0) {
+                e.lf_smoothing = i8::from(on);
+            }
+            return e;
+        }
+        if e.modular < 0 {
+            e.modular = 0;
+        }
+        if e.gaborish < 0 {
+            e.gaborish = i8::from(self.auto_gaborish());
+        }
+        if e.epf < 0 {
+            e.epf = self.auto_epf() as i8;
+        }
+        e
+    }
+
+    /// Gaborish on Auto: from effort 5, VarDCT, decoding speed below 4, distance above 0.5.
+    pub fn auto_gaborish(&self) -> bool {
+        self.effort >= 5 && self.modular != 1 && self.decode_speed < 4 && self.distance() > 0.5
+    }
+
+    /// Edge filter strength on Auto: grows with distance, limited by decoding speed.
+    pub fn auto_epf(&self) -> u8 {
+        if self.modular == 1 || self.decode_speed >= 3 {
+            return 0;
+        }
+        let d = self.distance();
+        let skip = usize::from(self.decode_speed == 2);
+        [0.7, 1.5, 4.0]
+            .iter()
+            .skip(skip)
+            .filter(|&&t| d >= t)
+            .count() as u8
     }
 }
 

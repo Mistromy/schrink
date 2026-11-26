@@ -2,28 +2,40 @@
 use crate::pixels::Preview;
 use eframe::{
     egui::{
-        self, Align, Align2, Color32, CursorIcon, FontId, Key, Label, Layout, Pos2, Rect, RichText,
-        Sense, Slider, UiBuilder, Vec2, pos2, vec2,
+        self, Align, Align2, Area, Color32, CursorIcon, FontId, Id, Key, Label, Layout, Order,
+        PointerButton, Pos2, Rect, RichText, Sense, Slider, UiBuilder, Vec2, pos2, vec2,
     },
     egui_wgpu::{self, RenderState, wgpu},
 };
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {
-    Split,
-    Left,
-    Right,
-    Difference,
+    // The numbers are what the shader expects.
+    Split = 0,
+    /// Only while holding Space.
+    Left = 1,
+    Difference = 3,
 }
 
 pub struct Viewer {
     rs: RenderState,
+    /// Size of the original's texture, which may be shrunk to fit the GPU.
     size: Option<Vec2>,
+    /// True pixel sizes: original, left side, right side.
+    full: Vec2,
+    sides: [Vec2; 2],
     pub mode: Mode,
     pub gain: f32,
+    /// Split into top and bottom instead of left and right.
+    vertical: bool,
+    /// Position of the split line, as a fraction of the view.
     split: f32,
     dragging_split: bool,
+    pub show_line: bool,
+    /// Time of the last left click, for double-click detection that ignores other buttons.
+    last_click: f64,
     fit: bool,
+    /// Points per texture pixel of the original.
     scale: f32,
     offset: Vec2,
 }
@@ -39,7 +51,7 @@ struct Gpu {
     bind: Option<wgpu::BindGroup>,
 }
 
-const PARAM_COUNT: usize = 12;
+const PARAM_COUNT: usize = 16;
 
 impl Viewer {
     pub fn new(rs: RenderState) -> Self {
@@ -48,10 +60,15 @@ impl Viewer {
         Self {
             rs,
             size: None,
+            full: Vec2::splat(1.0),
+            sides: [Vec2::splat(1.0); 2],
             mode: Mode::Split,
             gain: 8.0,
+            vertical: false,
             split: 0.5,
             dragging_split: false,
+            show_line: true,
+            last_click: f64::NEG_INFINITY,
             fit: true,
             scale: 1.0,
             offset: Vec2::ZERO,
@@ -62,10 +79,12 @@ impl Viewer {
         rs.device.limits().max_texture_dimension_2d
     }
 
-    /// Shows a new image on both sides until results arrive.
-    pub fn set_original(&mut self, p: &Preview) {
+    /// Shows a new image on both sides until results arrive. `width`, `height`: true size.
+    pub fn set_original(&mut self, p: &Preview, width: u32, height: u32) {
         let view = self.upload(p);
         self.size = Some(vec2(p.width as f32, p.height as f32));
+        self.full = vec2(width as f32, height as f32);
+        self.sides = [self.full; 2];
         self.fit = true;
         self.bind(|g| {
             g.a = Some(view.clone());
@@ -74,19 +93,41 @@ impl Viewer {
         });
     }
 
-    /// None shows the original on that side.
-    pub fn set_left(&mut self, p: Option<&Preview>) {
-        let view = p.map(|p| self.upload(p));
+    /// A result with its true pixel size; None shows the original on that side.
+    pub fn set_left(&mut self, result: Option<(&Preview, u32, u32)>) {
+        self.sides[0] = result.map_or(self.full, |(_, w, h)| vec2(w as f32, h as f32));
+        let view = result.map(|(p, _, _)| self.upload(p));
         self.bind(|g| g.a = view.or_else(|| g.original.clone()));
     }
 
-    pub fn set_right(&mut self, p: Option<&Preview>) {
-        let view = p.map(|p| self.upload(p));
+    pub fn set_right(&mut self, result: Option<(&Preview, u32, u32)>) {
+        self.sides[1] = result.map_or(self.full, |(_, w, h)| vec2(w as f32, h as f32));
+        let view = result.map(|(p, _, _)| self.upload(p));
         self.bind(|g| g.b = view.or_else(|| g.original.clone()));
     }
 
-    pub fn fit(&mut self) {
-        self.fit = true;
+    /// Back to the empty "drop an image" state.
+    pub fn clear(&mut self) {
+        self.size = None;
+        self.bind(|g| {
+            g.a = None;
+            g.b = None;
+            g.original = None;
+            g.bind = None;
+        });
+    }
+
+    /// Screen pixels per pixel of an image this wide.
+    fn zoom_of(&self, width: f32, ppp: f32) -> f32 {
+        let size = self.size.map_or(1.0, |s| s.x);
+        self.scale * ppp * size / width.max(1.0)
+    }
+
+    /// Zoom so that one pixel of an image this wide is one screen pixel.
+    fn one_to_one(&mut self, width: f32, rect: Rect, ppp: f32) {
+        let size = self.size.map_or(1.0, |s| s.x);
+        let target = width / (ppp * size);
+        self.zoom_at(rect.center(), rect, target / self.scale, ppp);
     }
 
     fn upload(&self, p: &Preview) -> wgpu::TextureView {
@@ -164,8 +205,16 @@ impl Viewer {
         };
         let ppp = ui.ctx().pixels_per_point();
 
-        if resp.double_clicked() {
-            self.fit = true;
+        // egui counts a right click followed by a left click as a double click,
+        // so left clicks are timed here.
+        if resp.clicked_by(PointerButton::Primary) {
+            let now = ui.input(|i| i.time);
+            if now - self.last_click < 0.35 {
+                self.fit = true;
+                self.last_click = f64::NEG_INFINITY;
+            } else {
+                self.last_click = now;
+            }
         }
         if let Some(mouse) = resp.hover_pos() {
             let factor = ui.input(|i| i.zoom_delta() * (i.smooth_scroll_delta().y * 0.004).exp());
@@ -173,33 +222,53 @@ impl Viewer {
                 self.zoom_at(mouse, rect, factor, ppp);
             }
         }
-
-        // Dragging near the line moves it, anywhere else pans.
-        let split_x = rect.left() + self.split * rect.width();
+        if self.fit {
+            // Never enlarge beyond 1:1 of the original.
+            let s = (rect.width() / size.x).min(rect.height() / size.y);
+            self.scale = s.min(self.full.x / (ppp * size.x));
+            self.offset = (rect.size() - size * self.scale) * 0.5;
+        }
+        // The split line stays on the visible part of the image, so it cannot get lost.
+        let axis = usize::from(self.vertical);
+        let image = Rect::from_min_size(rect.min + self.offset, size * self.scale).intersect(rect);
+        let lo = image.min[axis] + 2.0;
+        let hi = (image.max[axis] - 2.0).max(lo);
+        let split_at = (rect.min[axis] + self.split * rect.size()[axis]).clamp(lo, hi);
         let split_mode = self.mode == Mode::Split;
-        let near = |p: Pos2| split_mode && (p.x - split_x).abs() < 10.0;
-        if resp.drag_started() {
+        let near = |p: Pos2| split_mode && (p[axis] - split_at).abs() < 10.0;
+        // Right button: the line jumps to the pointer and follows it.
+        let jump = ui.input(|i| i.pointer.button_down(PointerButton::Secondary));
+        if jump && let Some(p) = resp.hover_pos() {
+            self.mode = Mode::Split;
+            let at = p[axis].clamp(lo, hi);
+            self.split = (at - rect.min[axis]) / rect.size()[axis];
+        }
+        if resp.drag_started_by(PointerButton::Primary) {
             self.dragging_split = ui.input(|i| i.pointer.press_origin()).is_some_and(near);
         }
-        if resp.dragged() {
+        if resp.dragged_by(PointerButton::Primary) {
             if self.dragging_split {
                 if let Some(p) = resp.interact_pointer_pos() {
-                    self.split = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                    let at = p[axis].clamp(lo, hi);
+                    self.split = (at - rect.min[axis]) / rect.size()[axis];
                 }
             } else {
                 self.offset += resp.drag_delta();
                 self.fit = false;
             }
         }
-        if resp.hover_pos().is_some_and(near) {
-            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        // Middle button: always moves the image, even over the line.
+        if resp.dragged_by(PointerButton::Middle) {
+            self.offset += resp.drag_delta();
+            self.fit = false;
         }
-
-        if self.fit {
-            // Never enlarge beyond 1:1.
-            let s = (rect.width() / size.x).min(rect.height() / size.y);
-            self.scale = s.min(1.0 / ppp);
-            self.offset = (rect.size() - size * self.scale) * 0.5;
+        if resp.hover_pos().is_some_and(near) {
+            let icon = if self.vertical {
+                CursorIcon::ResizeVertical
+            } else {
+                CursorIcon::ResizeHorizontal
+            };
+            ui.ctx().set_cursor_icon(icon);
         }
 
         let typing = ui.ctx().memory(|m| m.focused().is_some());
@@ -213,10 +282,14 @@ impl Viewer {
             size.x,
             size.y,
             self.scale,
-            self.split * rect.width(),
+            split_at - rect.min[axis],
             mode as u32 as f32,
             self.gain,
             ppp,
+            axis as f32,
+            if self.show_line { 1.0 } else { 0.0 },
+            0.0,
+            0.0,
             0.0,
         ];
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
@@ -225,11 +298,17 @@ impl Viewer {
         ));
 
         // Labels: the left one is a button that opens that side's settings.
-        let top = rect.top() + 8.0;
+        // With a top/bottom split the right side is the bottom one, so its label moves down.
         let half = rect.width() / 2.0 - 12.0;
+        let top = rect.top() + 8.0;
         let left_rect = Rect::from_min_size(pos2(rect.left() + 8.0, top), vec2(half, 30.0));
+        let right_top = if self.vertical {
+            rect.bottom() - 84.0
+        } else {
+            top
+        };
         let right_rect =
-            Rect::from_min_size(pos2(rect.right() - 8.0 - half, top), vec2(half, 30.0));
+            Rect::from_min_size(pos2(rect.right() - 8.0 - half, right_top), vec2(half, 30.0));
         let mut l = ui.new_child(
             UiBuilder::new()
                 .max_rect(left_rect)
@@ -249,54 +328,91 @@ impl Viewer {
             .background_color(Color32::from_black_alpha(160));
         r.add(Label::new(text).selectable(false));
 
-        self.bottom_bar(ui, rect, ppp);
+        self.corner_zoom(ui, rect, ppp);
+        self.bottom_bar(ui, rect);
         clicked
     }
 
-    /// Compare mode, difference gain and zoom, drawn over the bottom of the image.
-    fn bottom_bar(&mut self, ui: &mut egui::Ui, rect: Rect, ppp: f32) {
+    /// Each side's zoom in its bottom corner; clicking one shows that side at 1:1.
+    fn corner_zoom(&mut self, ui: &mut egui::Ui, rect: Rect, ppp: f32) {
+        let size = vec2(110.0, 28.0);
+        let y = rect.bottom() - 8.0 - size.y;
+        let corners = [
+            (
+                0,
+                pos2(rect.left() + 8.0, y),
+                Layout::left_to_right(Align::Max),
+            ),
+            (
+                1,
+                pos2(rect.right() - 8.0 - size.x, y),
+                Layout::right_to_left(Align::Max),
+            ),
+        ];
+        for (side, at, layout) in corners {
+            let width = self.sides[side].x;
+            let zoom = self.zoom_of(width, ppp) * 100.0;
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(Rect::from_min_size(at, size))
+                    .layout(layout),
+            );
+            let text = RichText::new(format!("{zoom:.0}%")).color(Color32::WHITE);
+            let button = egui::Button::new(text).fill(Color32::from_black_alpha(170));
+            let which = if side == 0 { "Left" } else { "Right" };
+            let hover = format!("{which} side's zoom. Click for 100%.");
+            if child.add(button).on_hover_text(hover).clicked() {
+                self.one_to_one(width, rect, ppp);
+            }
+        }
+    }
+
+    /// Compare mode and split settings, centred over the bottom of the image.
+    fn bottom_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let shade = egui::Frame::new()
-            .fill(Color32::from_black_alpha(170))
+            .fill(Color32::from_black_alpha(190))
             .inner_margin(4.0);
-        let bar = Rect::from_min_max(
-            pos2(rect.left() + 8.0, rect.bottom() - 40.0),
-            pos2(rect.right() - 8.0, rect.bottom() - 8.0),
-        );
-        let mut left = ui.new_child(
-            UiBuilder::new()
-                .max_rect(bar)
-                .layout(Layout::left_to_right(Align::Max)),
-        );
-        shade.show(&mut left, |ui| {
-            ui.horizontal(|ui| {
-                let m = &mut self.mode;
-                ui.selectable_value(m, Mode::Split, "Split");
-                ui.selectable_value(m, Mode::Left, "Left")
-                    .on_hover_text("Hold Space to see the left side");
-                ui.selectable_value(m, Mode::Right, "Right");
-                ui.selectable_value(m, Mode::Difference, "Difference");
-                if self.mode == Mode::Difference {
-                    let gain = Slider::new(&mut self.gain, 1.0..=64.0).logarithmic(true);
-                    ui.add(gain.text("gain"));
-                }
+        Area::new(Id::unique("viewer_bar"))
+            .order(Order::Foreground)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(pos2(rect.center().x, rect.bottom() - 8.0))
+            .constrain_to(rect)
+            .show(ui.ctx(), |ui| {
+                shade.show(ui, |ui| {
+                    ui.horizontal(|ui| self.bar_contents(ui));
+                });
             });
-        });
-        let mut right = ui.new_child(
-            UiBuilder::new()
-                .max_rect(bar)
-                .layout(Layout::right_to_left(Align::Max)),
-        );
-        shade.show(&mut right, |ui| {
-            let zoom = format!("{:.0}%", self.scale * ppp * 100.0);
-            ui.add(Label::new(RichText::new(zoom).color(Color32::WHITE)).selectable(false))
-                .on_hover_text("Scroll to zoom, double-click to fit");
-        });
+    }
+
+    fn bar_contents(&mut self, ui: &mut egui::Ui) {
+        let hint = "Drag the line, or hold the right button to move it anywhere. The middle button moves the image. \
+                    Hold Space to see only the left side. Double-click to fit.";
+        ui.selectable_value(&mut self.mode, Mode::Split, "Split")
+            .on_hover_text(hint);
+        ui.selectable_value(&mut self.mode, Mode::Difference, "Difference");
+        if self.mode == Mode::Difference {
+            let gain = Slider::new(&mut self.gain, 1.0..=64.0).logarithmic(true);
+            ui.add(gain.text("gain"));
+        } else {
+            ui.separator();
+            let arrow = if self.vertical { "↕" } else { "↔" };
+            let flip = ui
+                .button(arrow)
+                .on_hover_text("Split left/right or top/bottom");
+            if flip.clicked() {
+                self.vertical = !self.vertical;
+            }
+            let line = ui.selectable_label(self.show_line, "Line");
+            if line.on_hover_text("Show or hide the split line").clicked() {
+                self.show_line = !self.show_line;
+            }
+        }
     }
 
     fn zoom_at(&mut self, mouse: Pos2, rect: Rect, factor: f32, ppp: f32) {
         self.fit = false;
         let m = mouse - rect.min;
-        let new = (self.scale * factor).clamp(0.01, 64.0 / ppp);
+        let new = (self.scale * factor).clamp(0.005, 64.0 / ppp);
         self.offset = m - (m - self.offset) * (new / self.scale);
         self.scale = new;
     }

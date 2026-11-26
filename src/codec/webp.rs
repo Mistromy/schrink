@@ -25,7 +25,27 @@ pub struct Settings {
     pub exact: bool,
     /// Size in kB to aim for. 0 = off, quality is used.
     pub target_kb: u32,
+    /// Quality to aim for in dB of PSNR. 0 = off.
+    pub target_psnr: f32,
     pub multithreaded: bool,
+    pub alpha_compression: bool,
+    /// 0 none, 1 fast, 2 best.
+    pub alpha_filtering: u8,
+    /// 0 none, 1 segment smoothing, 2 pseudo-random dithering.
+    pub preprocessing: u8,
+    pub emulate_jpeg_size: bool,
+    pub hint: Hint,
+    pub qmin: u8,
+    pub qmax: u8,
+    pub low_memory: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Hint {
+    Default,
+    Picture,
+    Photo,
+    Graph,
 }
 
 impl Default for Settings {
@@ -48,7 +68,16 @@ impl Default for Settings {
             sharp_yuv: false,
             exact: false,
             target_kb: 0,
+            target_psnr: 0.0,
             multithreaded: true,
+            alpha_compression: true,
+            alpha_filtering: 1,
+            preprocessing: 0,
+            emulate_jpeg_size: false,
+            hint: Hint::Default,
+            qmin: 0,
+            qmax: 100,
+            low_memory: false,
         }
     }
 }
@@ -73,7 +102,21 @@ pub fn encode(img: &Image, s: &Settings) -> Result<Vec<u8>, String> {
     config.use_sharp_yuv = s.sharp_yuv as c_int;
     config.exact = s.exact as c_int;
     config.target_size = (s.target_kb as c_int).saturating_mul(1000);
+    config.target_PSNR = s.target_psnr;
     config.thread_level = s.multithreaded as c_int;
+    config.alpha_compression = s.alpha_compression as c_int;
+    config.alpha_filtering = s.alpha_filtering as c_int;
+    config.preprocessing = s.preprocessing as c_int;
+    config.emulate_jpeg_size = s.emulate_jpeg_size as c_int;
+    config.low_memory = s.low_memory as c_int;
+    config.qmin = s.qmin.min(s.qmax) as c_int;
+    config.qmax = s.qmax as c_int;
+    config.image_hint = match s.hint {
+        Hint::Default => w::WebPImageHint::WEBP_HINT_DEFAULT,
+        Hint::Picture => w::WebPImageHint::WEBP_HINT_PICTURE,
+        Hint::Photo => w::WebPImageHint::WEBP_HINT_PHOTO,
+        Hint::Graph => w::WebPImageHint::WEBP_HINT_GRAPH,
+    };
     if unsafe { w::WebPValidateConfig(&config) } == 0 {
         return Err("WebP: invalid settings".into());
     }
