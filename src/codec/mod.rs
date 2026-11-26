@@ -49,6 +49,18 @@ impl Format {
         }
     }
 
+    /// The output format matching a source, from its detected kind such as ".jpeg".
+    /// Formats this app cannot write become PNG, which keeps every pixel.
+    pub fn of_kind(kind: &str) -> Format {
+        match kind {
+            ".jpeg" | ".jpg" => Format::Jpeg,
+            ".webp" => Format::Webp,
+            ".avif" => Format::Avif,
+            ".jxl" => Format::Jxl,
+            _ => Format::Png,
+        }
+    }
+
     /// File extension without the dot.
     pub fn ext(self) -> &'static str {
         match self {
@@ -65,6 +77,8 @@ impl Format {
 #[derive(Clone, PartialEq)]
 pub struct Settings {
     pub format: Format,
+    /// Use the source's format; `format` then follows it.
+    pub keep_format: bool,
     /// 0 = automatic.
     pub threads: usize,
     pub target: Target,
@@ -81,6 +95,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             format: Format::Webp,
+            keep_format: false,
             threads: 0,
             target: Target::Off,
             measure: true,

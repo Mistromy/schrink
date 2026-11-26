@@ -3,6 +3,7 @@
 mod codec;
 mod config;
 mod controls;
+mod gpu_test;
 mod help;
 mod pixels;
 mod ui;
@@ -16,10 +17,11 @@ fn main() -> eframe::Result {
     let started = Instant::now();
     let load = config::process_age();
     let stored = config::Stored::load();
+    config::prioritise_this_thread();
 
     let mut gpu = egui_wgpu::WgpuConfiguration::default();
-    // The first run tries every graphics API (Vulkan, DX12, OpenGL) and remembers the one
-    // wgpu picked, so later runs start only that one. WGPU_BACKEND still overrides.
+    // The first run starts with wgpu's own choice and tests Vulkan, DX12 and OpenGL in the
+    // background; later runs start only the fastest. WGPU_BACKEND still overrides.
     if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut gpu.wgpu_setup
         && wgpu::Backends::from_env().is_none()
         && let Some(name) = stored.get_str("backend")

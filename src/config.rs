@@ -68,6 +68,8 @@ unsafe extern "system" {
         user: *mut u64,
     ) -> i32;
     fn GetSystemTimeAsFileTime(now: *mut u64);
+    fn GetCurrentThread() -> isize;
+    fn SetThreadPriority(thread: isize, priority: i32) -> i32;
     fn K32GetProcessMemoryInfo(process: isize, counters: *mut MemoryCounters, size: u32) -> i32;
 }
 
@@ -105,6 +107,16 @@ pub fn process_age() -> Option<Duration> {
         ok
     };
     (ok != 0).then(|| Duration::from_nanos(now.saturating_sub(creation) * 100))
+}
+
+/// Puts the calling thread ahead of the encoders, which use every core, so the window
+/// keeps up with the mouse while encoding.
+pub fn prioritise_this_thread() {
+    const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+    // SAFETY: changes only the priority of the calling thread.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
 }
 
 /// (private memory, working set) in bytes.

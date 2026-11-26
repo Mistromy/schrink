@@ -8,6 +8,10 @@ rust-version = "1.95"
 # Without the screen-reader bridge.
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "system_fonts", "wgpu"] }
 rfd = "0.18"
+# Pasting images, copied files and paths with Ctrl+V.
+arboard = "3.7"
+# Waits for the GPU in the graphics API test.
+pollster = "0.4"
 fast_image_resize = { version = "6.2", features = ["rayon"] }
 # JPEG: MozJPEG, built from source (uses nasm when installed for its fast SIMD code).
 # icc_io: needed to write colour profiles into JPEGs.

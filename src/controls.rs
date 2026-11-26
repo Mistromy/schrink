@@ -47,7 +47,7 @@ pub struct Last {
     pub missed: bool,
 }
 
-/// Shows `add` normally, or greyed out under a line saying what it `needs`, or not at all.
+/// Shows `add` normally, or greyed out (saying on hover what it `needs`), or not at all.
 pub fn gated(
     ui: &mut egui::Ui,
     show_unavailable: bool,
@@ -58,8 +58,10 @@ pub fn gated(
     if available {
         add(ui);
     } else if show_unavailable {
-        ui.label(RichText::new(format!("Needs {needs}:")).small().weak());
-        ui.add_enabled_ui(false, add);
+        // Greyed out; resting on it says what it needs.
+        ui.add_enabled_ui(false, add)
+            .response
+            .on_disabled_hover_text(format!("Needs {needs}"));
     }
 }
 
@@ -407,27 +409,56 @@ fn threads(ui: &mut egui::Ui, threads: &mut usize) {
     .reset(threads, 0);
 }
 
-/// Format picker and that format's settings.
+/// Format picker and that format's settings. `original`: the source's format.
 /// `jpeg_444`: Some when the source is a JPEG that is not resized, so it can be recompressed;
 /// true when that JPEG is 4:4:4 or greyscale.
 pub fn format_ui(
     ui: &mut egui::Ui,
     s: &mut codec::Settings,
     jpeg_444: Option<bool>,
+    original: Option<Format>,
     last: Last,
     show: bool,
 ) {
-    let formats: Vec<(Format, &str)> = Format::ALL.iter().map(|&f| (f, f.name())).collect();
-    let current = formats.iter().find(|f| f.0 == s.format).map_or("", |f| f.1);
+    if s.keep_format
+        && let Some(f) = original
+    {
+        s.format = f;
+    }
+    let original_label = match original {
+        Some(f) => format!("Original ({})", f.name()),
+        None => "Original".to_owned(),
+    };
+    let current = if s.keep_format {
+        original_label.clone()
+    } else {
+        s.format.name().to_owned()
+    };
     let combo = ComboBox::from_id_salt("format")
         .selected_text(current)
         .show_ui(ui, |ui| {
-            for &(f, l) in &formats {
-                ui.selectable_value(&mut s.format, f, l);
+            if ui
+                .selectable_label(s.keep_format, &original_label)
+                .clicked()
+            {
+                s.keep_format = true;
+                if let Some(f) = original {
+                    s.format = f;
+                }
+            }
+            for &f in &Format::ALL {
+                let on = !s.keep_format && s.format == f;
+                if ui.selectable_label(on, f.name()).clicked() {
+                    s.keep_format = false;
+                    s.format = f;
+                }
             }
         });
     help::attach(&combo.response, help::FORMAT);
-    Row::of(ui, combo.response.rect).reset(&mut s.format, Format::Webp);
+    if Row::of(ui, combo.response.rect).0 {
+        s.keep_format = false;
+        s.format = Format::Webp;
+    }
     let t = &mut s.target;
     match s.format {
         Format::Jxl => jxl_ui(ui, &mut s.jxl, t, &mut s.threads, jpeg_444, last, show),

@@ -170,8 +170,6 @@ struct Section<'a> {
     cancel: &'a AtomicBool,
 }
 
-/// libjxl's own runner, except that it skips the remaining work and reports an error
-/// once cancelled. libjxl then unwinds normally and returns that error.
 unsafe extern "C" {
     fn JxlEncoderVersion() -> u32;
 }
@@ -189,6 +187,8 @@ pub fn warm_up() {
     }
 }
 
+/// libjxl's own runner, except that it skips the remaining work and reports an error
+/// once cancelled. libjxl then unwinds normally and returns that error.
 unsafe extern "C" fn run_cancellable(
     runner: *mut c_void,
     jxl: *mut c_void,

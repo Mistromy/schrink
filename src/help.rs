@@ -323,6 +323,10 @@ Box: averages whole pixels; clean for exact halves and quarters.
 Nearest: copies pixels without blending. For pixel art only.";
 
 pub const FORMAT: &str = "\
+Original: the same format as the opened file, for example to only resize it. PNG and other \
+lossless sources stay lossless; JPEG, WebP and AVIF are encoded again with the settings below. \
+Formats this app cannot write (GIF, BMP, TIFF and others) become PNG.
+
 JPEG XL: the most capable format. Best for photos at high quality, lossless, and repacking \
 existing JPEGs. Browser support is still incomplete.
 

@@ -526,3 +526,21 @@ pub fn resize(img: &Image, width: u32, height: u32, filter: Filter) -> Result<Im
         icc: img.icc.clone(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    /// The GPU rejects (and the app crashed on) halved copies of the wrong size or count.
+    #[test]
+    fn mip_sizes_match_the_gpu() {
+        for (w, h) in [(6000u32, 4000u32), (1, 1), (5, 3), (1024, 1)] {
+            let levels = super::mips(w, h, &vec![0u8; (w * h * 4) as usize]);
+            let count = 32 - w.max(h).leading_zeros(); // floor(log2) + 1
+            assert_eq!(levels.len() as u32 + 1, count, "{w}x{h}");
+            for (i, (lw, lh, data)) in levels.iter().enumerate() {
+                let l = i as u32 + 1;
+                assert_eq!((*lw, *lh), ((w >> l).max(1), (h >> l).max(1)));
+                assert_eq!(data.len(), (*lw * *lh * 4) as usize);
+            }
+        }
+    }
+}

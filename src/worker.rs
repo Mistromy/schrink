@@ -428,3 +428,154 @@ fn search(
     let (best, missed) = pick.expect("at least one encode ran");
     Ok((best, tries, missed))
 }
+
+#[cfg(test)]
+mod tests {
+    //! Every encoder on a small generated image, through the same path as the app.
+    use super::*;
+    use crate::codec::{avif, jpeg, score::ssimulacra2};
+
+    const LIMIT: u32 = 8192;
+
+    /// A 96 x 64 photo-like image, written as `ext` and opened.
+    fn source(ext: &str) -> Arc<Source> {
+        let (w, h) = (96u32, 64u32);
+        let mut rgb = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                // Smooth gradients with light grain, like a photo.
+                let n = ((x * 7 + y * 13) % 5) as u8;
+                rgb.extend([(x * 2) as u8 + n, (y * 3) as u8 + n, 160 - n]);
+            }
+        }
+        let dir = std::env::temp_dir().join("imageconvert-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("test.{ext}"));
+        image::save_buffer(&path, &rgb, w, h, image::ExtendedColorType::Rgb8).unwrap();
+        Arc::new(pixels::open(&path, LIMIT, &Cancel::default()).unwrap())
+    }
+
+    fn run(src: &Arc<Source>, s: &codec::Settings, region: Option<Region>) -> Encoded {
+        let (e, _) = encode(
+            src,
+            s,
+            &Resize::default(),
+            region,
+            LIMIT,
+            &Cancel::default(),
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", s.describe(false)));
+        assert!(!e.bytes.is_empty());
+        e
+    }
+
+    /// Decoded result against the source.
+    fn score(src: &Source, e: &Encoded) -> f64 {
+        let d = codec::decode(
+            &e.bytes,
+            e.format,
+            src.image.icc.as_deref(),
+            0,
+            &Cancel::default(),
+        )
+        .unwrap();
+        assert_eq!((d.width, d.height), (src.image.width, src.image.height));
+        ssimulacra2(&src.image, &d).unwrap()
+    }
+
+    fn settings(format: Format) -> codec::Settings {
+        codec::Settings {
+            format,
+            measure: false,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn every_format_lossy() {
+        let src = source("png");
+        for format in Format::ALL {
+            let e = run(&src, &settings(format), None);
+            let v = score(&src, &e);
+            assert!(v > 50.0, "{}: score {v}", format.name());
+        }
+    }
+
+    #[test]
+    fn lossless_is_exact() {
+        let src = source("png");
+        let mut s = settings(Format::Webp);
+        s.webp.lossless = true;
+        let mut a = settings(Format::Avif);
+        a.avif.lossless = true;
+        let mut j = settings(Format::Jxl);
+        j.jxl.lossless = true;
+        for s in [s, a, j, settings(Format::Png)] {
+            let e = run(&src, &s, None);
+            let v = score(&src, &e);
+            assert!(v > 99.0, "{}: score {v}", s.describe(false));
+        }
+    }
+
+    #[test]
+    fn avif_encoders() {
+        let src = source("png");
+        for encoder in [avif::Encoder::Svt, avif::Encoder::Aom] {
+            let mut s = settings(Format::Avif);
+            s.avif.encoder = encoder;
+            s.avif.grain = 10;
+            run(&src, &s, None);
+        }
+    }
+
+    #[test]
+    fn jpeg_encoders() {
+        let src = source("png");
+        let mut encoders = vec![jpeg::Encoder::MozJpeg, jpeg::Encoder::Turbo];
+        if jpeg::HAS_JPEGLI {
+            encoders.push(jpeg::Encoder::Jpegli);
+        }
+        for encoder in encoders {
+            let mut s = settings(Format::Jpeg);
+            s.jpeg.encoder = encoder;
+            let e = run(&src, &s, None);
+            let v = score(&src, &e);
+            assert!(v > 50.0, "{}: score {v}", s.describe(false));
+        }
+    }
+
+    #[test]
+    fn jpeg_recompression_rebuilds_the_original() {
+        let src = source("jpg");
+        assert!(src.jpeg.is_some());
+        let e = run(&src, &settings(Format::Jxl), None);
+        assert!(e.verified);
+        assert!(e.bytes.len() < src.file_size);
+    }
+
+    #[test]
+    fn size_target() {
+        let src = source("png");
+        let mut s = settings(Format::Webp);
+        s.target = Target::Size(1.5);
+        let e = run(&src, &s, None);
+        assert!(e.found_quality.is_some());
+        assert!(e.missed || e.bytes.len() <= 1500, "{} bytes", e.bytes.len());
+    }
+
+    #[test]
+    fn region_preview() {
+        let src = source("png");
+        let e = run(&src, &settings(Format::Webp), Some([16, 16, 32, 32]));
+        assert_eq!((e.width, e.height), (96, 64));
+        let r = e.region.unwrap();
+        assert!((r[0] - 16.0 / 96.0).abs() < 1e-6 && (r[3] - 48.0 / 64.0).abs() < 1e-6);
+        assert!((e.fraction - 32.0 * 32.0 / (96.0 * 64.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn original_format() {
+        assert!(Format::of_kind(".jpeg") == Format::Jpeg);
+        assert!(Format::of_kind(".gif") == Format::Png);
+    }
+}

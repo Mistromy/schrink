@@ -1,5 +1,6 @@
 //! Window contents: the settings for each side, size readouts, undo.
 //! Lines never appear or vanish on their own: only your own clicks change the layout.
+use crate::gpu_test::{self, Measured};
 use crate::{
     codec::{self, Target, avif, jxl},
     config::{self, Startup, Stored},
@@ -16,7 +17,7 @@ use eframe::egui::{
 use std::{
     cmp::Ordering,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -396,12 +397,16 @@ pub struct App {
     first_frame: bool,
     /// Graphics card and API in use.
     gpu: String,
+    /// The graphics API test, while it runs.
+    gpu_test: Option<mpsc::Receiver<Vec<Measured>>>,
+    /// Time to build a frame on the CPU, smoothed, in ms.
+    frame_ms: f32,
 }
 
 impl App {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        mut stored: Stored,
+        stored: Stored,
         startup: Startup,
     ) -> Result<Self, String> {
         let rs = cc
@@ -410,9 +415,7 @@ impl App {
             .ok_or_else(|| "no GPU renderer available".to_owned())?;
         let limit = Viewer::texture_limit(&rs);
         let info = rs.adapter.get_info();
-        let backend = info.backend.to_str();
-        stored.set("backend", backend);
-        let gpu = format!("{} ({backend})", info.name);
+        let gpu = format!("{} ({})", info.name, info.backend.to_str());
         let left = Side::new(&cc.egui_ctx, limit);
         let right = Side::new(&cc.egui_ctx, limit);
         let committed = Snapshot {
@@ -442,6 +445,8 @@ impl App {
             created: Instant::now(),
             first_frame: true,
             gpu,
+            gpu_test: None,
+            frame_ms: 0.0,
         };
         // A file dropped onto the exe arrives as an argument.
         if let Some(path) = std::env::args_os().nth(1) {
@@ -749,6 +754,77 @@ impl App {
         }
     }
 
+    /// Ctrl+V outside a text field: a copied file, an image, or a path as text.
+    fn paste_keys(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let pressed = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(e, egui::Event::Paste(_))
+                    || matches!(
+                        e,
+                        egui::Event::Key { key: Key::V, pressed: true, modifiers, .. }
+                            if modifiers.command
+                    )
+            })
+        });
+        if !pressed {
+            return;
+        }
+        match pasted() {
+            Ok(path) => self.open(path),
+            Err(e) => self.open_error = Some(e),
+        }
+    }
+
+    /// Tests the graphics APIs in the background.
+    fn test_gpu(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(gpu_test::run());
+            ctx.request_repaint();
+        });
+        self.gpu_test = Some(rx);
+    }
+
+    /// Keeps the fastest graphics API for the next start, once the test finished.
+    fn gpu_test_done(&mut self) {
+        let Some(results) = self.gpu_test.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+            return;
+        };
+        self.gpu_test = None;
+        let best = gpu_test::best(&results);
+        if let Some(b) = best {
+            self.stored.set("backend", b.to_str());
+        }
+        let lines: Vec<String> = results
+            .iter()
+            .map(|m| {
+                let name = match m.backend {
+                    eframe::egui_wgpu::wgpu::Backend::Vulkan => "Vulkan",
+                    eframe::egui_wgpu::wgpu::Backend::Dx12 => "DX12",
+                    _ => "OpenGL",
+                };
+                let chosen = if Some(m.backend) == best {
+                    ", used"
+                } else {
+                    ""
+                };
+                match (m.frame, m.start) {
+                    (Some(f), Some(s)) => format!(
+                        "{name}: {:.2} ms per frame, starts in {:.2} s{chosen}",
+                        f.as_secs_f64() * 1000.0,
+                        s.as_secs_f64()
+                    ),
+                    _ => format!("{name}: {}", m.detail),
+                }
+            })
+            .collect();
+        self.stored.set("gpu_results", lines.join(" | "));
+    }
+
     // ---- Panels ----
 
     fn prefs_window(&mut self, ctx: &egui::Context) {
@@ -757,6 +833,10 @@ impl App {
         let p = &mut self.prefs;
         let startup = self.startup;
         let gpu = &self.gpu;
+        let frame_ms = self.frame_ms;
+        let gpu_results = self.stored.get_str("gpu_results").map(str::to_owned);
+        let testing = self.gpu_test.is_some();
+        let mut test_again = false;
         egui::Window::new("Settings")
             .open(&mut open)
             .resizable(false)
@@ -786,6 +866,28 @@ impl App {
                     secs(startup.first_frame)
                 ));
                 ui.label(format!("GPU: {gpu}"));
+                ui.weak(format!("Building a frame: {frame_ms:.1} ms"));
+                match gpu_results {
+                    _ if testing => {
+                        ui.horizontal(|ui| {
+                            ui.add(Spinner::new());
+                            ui.weak("Testing graphics APIs…");
+                        });
+                    }
+                    Some(r) => {
+                        for line in r.split(" | ") {
+                            ui.weak(line);
+                        }
+                    }
+                    None => {}
+                }
+                if !testing && ui.button("Test graphics APIs again").on_hover_text(
+                    "Runs Vulkan, DX12 and OpenGL on test work like the viewer's and uses \
+                     the fastest from the next start.",
+                ).clicked()
+                {
+                    test_again = true;
+                }
                 if let Some((private, working)) = config::memory() {
                     let mb = |b: usize| b as f64 / 1e6;
                     ui.label(format!(
@@ -802,6 +904,9 @@ impl App {
                 reset_all = reset.clicked();
             });
         self.prefs_open = open;
+        if test_again {
+            self.test_gpu(ctx);
+        }
         if reset_all {
             self.stored.clear();
             self.prefs = Prefs::load(&self.stored);
@@ -975,6 +1080,7 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let frame_started = Instant::now();
         let ctx = ui.ctx().clone();
         help::configure(&ctx, self.prefs.help);
         self.poll();
@@ -983,6 +1089,7 @@ impl eframe::App for App {
             self.open(path);
         }
         self.undo_keys(&ctx);
+        self.paste_keys(&ctx);
 
         egui::Panel::right("settings")
             .resizable(false)
@@ -1029,12 +1136,18 @@ impl eframe::App for App {
                 jxl::warm_up();
                 avif::warm_up();
             });
+            if self.stored.get_str("gpu_results").is_none() {
+                self.test_gpu(&ctx);
+            }
         }
+        self.gpu_test_done();
         self.left.sync(src);
         self.right.sync(src);
         self.follow_view();
         self.commit(&ctx, true);
         self.debounce(&ctx);
+        let ms = frame_started.elapsed().as_secs_f32() * 1000.0;
+        self.frame_ms += (ms - self.frame_ms) * 0.1;
     }
 }
 
@@ -1144,7 +1257,13 @@ fn save(src: Option<&Source>, side: &mut Side, dest: Destination) {
             .map(|home| PathBuf::from(home).join("Downloads"))
             .filter(|d| d.is_dir())
     };
-    let path = match dest {
+    // A pasted image lives in the temp folder: "next to the original" means Downloads.
+    let pasted = src.path.starts_with(std::env::temp_dir());
+    let target = match dest {
+        Destination::Beside if pasted => Destination::Downloads,
+        d => d,
+    };
+    let path = match target {
         Destination::Beside => free_name(&src.path, src.path.parent(), ext),
         Destination::Downloads => match downloads() {
             Some(dir) => free_name(&src.path, Some(&dir), ext),
@@ -1174,6 +1293,41 @@ fn save(src: Option<&Source>, side: &mut Side, dest: Destination) {
         }
         Err(e) => side.error = Some(format!("could not save: {e}")),
     }
+}
+
+/// Name of the file a pasted image is written to, in the temp folder.
+const PASTED: &str = "pasted.png";
+
+/// The clipboard as a file to open: a copied file, an image (written to a temporary PNG),
+/// or text naming a file.
+fn pasted() -> Result<PathBuf, String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    if let Ok(files) = clipboard.get().file_list()
+        && let Some(first) = files.into_iter().next()
+    {
+        return Ok(first);
+    }
+    if let Ok(image) = clipboard.get_image() {
+        let dir = std::env::temp_dir().join("imageconvert");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(PASTED);
+        image::save_buffer(
+            &path,
+            &image.bytes,
+            image.width as u32,
+            image.height as u32,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| format!("could not keep the pasted image: {e}"))?;
+        return Ok(path);
+    }
+    if let Ok(text) = clipboard.get_text() {
+        let path = PathBuf::from(text.trim().trim_matches('"'));
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    Err("nothing to paste: copy an image or an image file first".into())
 }
 
 /// photo.jpg -> photo-compressed.avif, or photo-compressed-2.avif if that exists.
@@ -1393,7 +1547,8 @@ fn side_settings(ui: &mut egui::Ui, side: &mut Side, src: Option<&Source>, show:
         .filter(|s| s.jpeg.is_some() && !side.resizes(s))
         .map(|s| s.jpeg_444);
     let last = side.last(src);
-    format_ui(ui, &mut side.settings, jpeg_444, last, show);
+    let original = src.map(|s| codec::Format::of_kind(&s.kind));
+    format_ui(ui, &mut side.settings, jpeg_444, original, last, show);
     ui.separator();
     resize_ui(ui, &mut side.resize, src, show);
 }
