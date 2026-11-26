@@ -20,8 +20,10 @@ Supported output formats:
 
 # Download:
 
-Windows 10 and 11, 64-bit. Download the zip from the latest release, unpack it anywhere and
-run `schrink.exe`. Nothing is installed; settings are kept in `%APPDATA%\schrink`.
+Windows 10 and 11, 64-bit.  
+Download and run installer from [latest release](https://github.com/Mistromy/schrink/releases/latest)  
+OR  
+Download download zip from [latest release](https://github.com/Mistromy/schrink/releases/latest), unpack and run schrink.exe
 
 Windows may warn that the app is unrecognised, because it is not code-signed: choose
 "More info", then "Run anyway".

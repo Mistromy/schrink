@@ -1139,6 +1139,8 @@ impl eframe::App for App {
         if self.first_frame {
             self.first_frame = false;
             self.startup.first_frame = self.created.elapsed();
+            // This start worked; see choose_backend in main.rs.
+            self.stored.remove("starting");
             // The codec libraries load on first use. Loading them now, while you pick
             // an image, keeps that wait out of the first encode.
             std::thread::spawn(|| {
