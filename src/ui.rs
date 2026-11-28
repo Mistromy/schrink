@@ -401,6 +401,8 @@ pub struct App {
     gpu_test: Option<mpsc::Receiver<Vec<Measured>>>,
     /// Time to build a frame on the CPU, smoothed, in ms.
     frame_ms: f32,
+    /// Ctrl+V was held last frame, so holding it pastes once.
+    paste_held: bool,
 }
 
 impl App {
@@ -447,6 +449,7 @@ impl App {
             gpu,
             gpu_test: None,
             frame_ms: 0.0,
+            paste_held: false,
         };
         // A file dropped onto the exe arrives as an argument.
         if let Some(path) = std::env::args_os().nth(1) {
@@ -755,21 +758,21 @@ impl App {
     }
 
     /// Ctrl+V outside a text field: a copied file, an image, or a path as text.
+    /// egui turns Ctrl+V into a text or image event, and into nothing at all when the
+    /// clipboard holds files copied in Explorer. So the keys are also read from Windows.
     fn paste_keys(&mut self, ctx: &egui::Context) {
+        let held = ctrl_v_held();
+        let pressed_now = held && !self.paste_held;
+        self.paste_held = held;
         if ctx.egui_wants_keyboard_input() {
             return;
         }
-        let pressed = ctx.input(|i| {
-            i.events.iter().any(|e| {
-                matches!(e, egui::Event::Paste(_))
-                    || matches!(
-                        e,
-                        egui::Event::Key { key: Key::V, pressed: true, modifiers, .. }
-                            if modifiers.command
-                    )
-            })
+        let event = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Paste(_) | egui::Event::PasteImage(_)))
         });
-        if !pressed {
+        if !event && !pressed_now {
             return;
         }
         match pasted() {
@@ -1314,6 +1317,17 @@ fn open_licenses() {
     if let Some(file) = file.filter(|f| f.exists()) {
         let _ = std::process::Command::new("explorer").arg(file).spawn();
     }
+}
+
+/// Ctrl and V are both held, as Windows sees it.
+fn ctrl_v_held() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetKeyState(key: i32) -> i16;
+    }
+    const VK_CONTROL: i32 = 0x11;
+    // SAFETY: reads key state only.
+    unsafe { GetKeyState(VK_CONTROL) < 0 && GetKeyState(b'V' as i32) < 0 }
 }
 
 /// Name of the file a pasted image is written to, in the temp folder.

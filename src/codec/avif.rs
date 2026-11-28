@@ -63,6 +63,8 @@ pub struct Settings {
     pub aq_mode: i8,
     /// Extra "key=value" lines, one per line, for the encoder in use.
     pub extra: String,
+    /// Limited ("TV") range YUV, which some video tools expect. Full range keeps more shades.
+    pub limited_range: bool,
 }
 
 impl Default for Settings {
@@ -92,6 +94,7 @@ impl Default for Settings {
             chroma_deltaq: false,
             aq_mode: -1,
             extra: String::new(),
+            limited_range: false,
         }
     }
 }
@@ -192,6 +195,11 @@ struct Options {
     sharp_yuv: c_int,
     threads: c_int,
     extra: *const c_char,
+    exif: *const u8,
+    exif_len: usize,
+    xmp: *const u8,
+    xmp_len: usize,
+    limited_range: c_int,
 }
 
 /// Loads libavif and the AV1 encoders and decoder, which are otherwise loaded on first use.
@@ -234,7 +242,14 @@ unsafe extern "C" {
     fn shim_avif_free(buffer: *mut u8);
 }
 
-pub fn encode(img: &Image, s: &Settings, threads: usize) -> Result<Vec<u8>, String> {
+pub fn encode(
+    img: &Image,
+    s: &Settings,
+    threads: usize,
+    meta: &super::meta::Metadata,
+) -> Result<Vec<u8>, String> {
+    let exif = meta.exif.as_deref().unwrap_or(&[]);
+    let xmp = meta.xmp.as_deref().unwrap_or(&[]);
     let extra = std::ffi::CString::new(s.encoder_options())
         .map_err(|_| "AVIF: encoder options contain a null character")?;
     let o = Options {
@@ -251,6 +266,11 @@ pub fn encode(img: &Image, s: &Settings, threads: usize) -> Result<Vec<u8>, Stri
         sharp_yuv: s.sharp_yuv as c_int,
         threads: threads as c_int,
         extra: extra.as_ptr(),
+        exif: exif.as_ptr(),
+        exif_len: exif.len(),
+        xmp: xmp.as_ptr(),
+        xmp_len: xmp.len(),
+        limited_range: s.limited_range as c_int,
     };
     let icc = img.icc.as_deref().unwrap_or(&[]);
     let mut out = std::ptr::null_mut();

@@ -27,6 +27,13 @@ typedef struct {
     int subsampling;      /* 0 default, 1 4:4:4, 2 4:2:2, 3 4:2:0 */
     int chroma_quality;   /* 0-100, -1 same as quality */
     int force_baseline;   /* 8-bit quantisation tables, readable by every decoder */
+    int restart_rows;     /* restart marker every n rows of blocks, 0 none */
+    int optimize_scans;   /* -1 default, 0/1 */
+    int dc_scan_mode;     /* -1 default, 0-2 */
+    float lambda1;        /* trellis lambda log scales, < 0 default */
+    float lambda2;
+    int freq_split;       /* -1 default */
+    int lambda_weights;   /* -1 default, 0/1 */
 } shim_jpeg_options;
 
 struct shim_error {
@@ -98,7 +105,20 @@ int shim_jpeg_encode(const unsigned char *pixels, int width, int height,
         jpeg_c_set_bool_param(&cinfo, JBOOLEAN_TRELLIS_Q_OPT, o->trellis_opt_table);
         jpeg_c_set_int_param(&cinfo, JINT_TRELLIS_NUM_LOOPS, o->trellis_loops);
         jpeg_c_set_bool_param(&cinfo, JBOOLEAN_OVERSHOOT_DERINGING, o->deringing);
+        if (o->optimize_scans >= 0)
+            jpeg_c_set_bool_param(&cinfo, JBOOLEAN_OPTIMIZE_SCANS, o->optimize_scans);
+        if (o->dc_scan_mode >= 0)
+            jpeg_c_set_int_param(&cinfo, JINT_DC_SCAN_OPT_MODE, o->dc_scan_mode);
+        if (o->lambda1 >= 0)
+            jpeg_c_set_float_param(&cinfo, JFLOAT_LAMBDA_LOG_SCALE1, o->lambda1);
+        if (o->lambda2 >= 0)
+            jpeg_c_set_float_param(&cinfo, JFLOAT_LAMBDA_LOG_SCALE2, o->lambda2);
+        if (o->freq_split >= 0)
+            jpeg_c_set_int_param(&cinfo, JINT_TRELLIS_FREQ_SPLIT, o->freq_split);
+        if (o->lambda_weights >= 0)
+            jpeg_c_set_bool_param(&cinfo, JBOOLEAN_USE_LAMBDA_WEIGHT_TBL, o->lambda_weights);
     }
+    cinfo.restart_in_rows = o->restart_rows;
     if (o->chroma_quality >= 0 && o->color_space == JCS_YCbCr) {
         /* Build the tables at the chroma quality, keep the chroma table, then redo luma. */
         JQUANT_TBL saved;
@@ -143,6 +163,65 @@ int shim_jpeg_encode(const unsigned char *pixels, int width, int height,
     }
     jpeg_finish_compress(&cinfo);
     jpeg_destroy_compress(&cinfo);
+
+    *out = buffer;
+    *out_len = buffer_len;
+    return 0;
+}
+
+/* Lossless repack, like jpegtran: the compressed data is read and written again without
+ * decoding to pixels, so every pixel stays exactly the same. Huffman tables are optimised,
+ * and the scans made progressive (MozJPEG's scan search) when asked. Metadata segments
+ * are not copied here; the Rust side puts the chosen ones back. */
+int shim_jpeg_repack(const unsigned char *in, unsigned long in_len, int progressive,
+                     int arithmetic, unsigned char **out, unsigned long *out_len,
+                     char *message, int message_len) {
+    struct jpeg_decompress_struct src;
+    struct jpeg_compress_struct dst;
+    struct shim_error err;
+    unsigned char *volatile buffer = NULL;
+    unsigned long buffer_len = 0;
+    jvirt_barray_ptr *coefficients;
+
+    memset(&src, 0, sizeof(src));
+    memset(&dst, 0, sizeof(dst));
+    src.err = jpeg_std_error(&err.base);
+    dst.err = &err.base;
+    err.base.error_exit = shim_error_exit;
+    err.base.output_message = shim_no_output;
+    err.message = message;
+    err.message_len = message_len;
+    *out = NULL;
+    *out_len = 0;
+
+    if (setjmp(err.jump)) {
+        jpeg_destroy_compress(&dst);
+        jpeg_destroy_decompress(&src);
+        if (buffer) free(buffer);
+        return 1;
+    }
+
+    jpeg_create_decompress(&src);
+    jpeg_create_compress(&dst);
+    jpeg_mem_src(&src, in, in_len);
+    jpeg_read_header(&src, TRUE);
+    coefficients = jpeg_read_coefficients(&src);
+
+    /* MozJPEG's full profile searches for the smallest progressive scans; the fastest
+     * profile keeps plain sequential (baseline-style) scans. */
+    jpeg_c_set_int_param(&dst, JINT_COMPRESS_PROFILE,
+                         progressive ? JCP_MAX_COMPRESSION : JCP_FASTEST);
+    jpeg_copy_critical_parameters(&src, &dst);
+    dst.optimize_coding = TRUE;
+    dst.arith_code = arithmetic ? TRUE : FALSE;
+    if (progressive) jpeg_simple_progression(&dst);
+
+    jpeg_mem_dest(&dst, (unsigned char **)&buffer, &buffer_len);
+    jpeg_write_coefficients(&dst, coefficients);
+    jpeg_finish_compress(&dst);
+    jpeg_finish_decompress(&src);
+    jpeg_destroy_compress(&dst);
+    jpeg_destroy_decompress(&src);
 
     *out = buffer;
     *out_len = buffer_len;

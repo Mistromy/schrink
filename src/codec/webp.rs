@@ -38,6 +38,10 @@ pub struct Settings {
     pub qmin: u8,
     pub qmax: u8,
     pub low_memory: bool,
+    /// 0-100: lets the encoder drop detail where the first partition would overflow.
+    pub partition_limit: u8,
+    /// Two frames that look like one still image, so Discord lets it be saved as a GIF.
+    pub discord: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -78,11 +82,13 @@ impl Default for Settings {
             qmin: 0,
             qmax: 100,
             low_memory: false,
+            partition_limit: 0,
+            discord: false,
         }
     }
 }
 
-pub fn encode(img: &Image, s: &Settings) -> Result<Vec<u8>, String> {
+pub fn encode(img: &Image, s: &Settings, meta: &super::meta::Metadata) -> Result<Vec<u8>, String> {
     // libwebp takes 8-bit input only.
     let rgba = img.to_rgba8();
     let mut config = w::WebPConfig::new().map_err(|_| "WebP: wrong libwebp version")?;
@@ -109,6 +115,7 @@ pub fn encode(img: &Image, s: &Settings) -> Result<Vec<u8>, String> {
     config.preprocessing = s.preprocessing as c_int;
     config.emulate_jpeg_size = s.emulate_jpeg_size as c_int;
     config.low_memory = s.low_memory as c_int;
+    config.partition_limit = s.partition_limit.min(100) as c_int;
     config.qmin = s.qmin.min(s.qmax) as c_int;
     config.qmax = s.qmax as c_int;
     config.image_hint = match s.hint {
@@ -148,14 +155,26 @@ pub fn encode(img: &Image, s: &Settings) -> Result<Vec<u8>, String> {
         bytes
     };
 
-    match img.icc.as_deref() {
-        Some(icc) => with_icc(&bitstream, icc),
-        None => Ok(bitstream),
+    if s.discord {
+        return animated(&bitstream, &rgba, img, meta);
+    }
+    let chunks: Vec<(&std::ffi::CStr, &[u8])> = [
+        (c"ICCP", img.icc.as_deref()),
+        (c"EXIF", meta.exif.as_deref()),
+        (c"XMP ", meta.xmp.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(name, data)| data.map(|d| (name, d)))
+    .collect();
+    if chunks.is_empty() {
+        Ok(bitstream)
+    } else {
+        with_chunks(&bitstream, &chunks)
     }
 }
 
-/// Wraps the image in the extended container to add a colour profile.
-fn with_icc(bitstream: &[u8], icc: &[u8]) -> Result<Vec<u8>, String> {
+/// Wraps the image in the extended container to add a colour profile and metadata.
+fn with_chunks(bitstream: &[u8], chunks: &[(&std::ffi::CStr, &[u8])]) -> Result<Vec<u8>, String> {
     unsafe {
         let mux = w::WebPMuxNew();
         if mux.is_null() {
@@ -165,22 +184,137 @@ fn with_icc(bitstream: &[u8], icc: &[u8]) -> Result<Vec<u8>, String> {
             bytes: bitstream.as_ptr(),
             size: bitstream.len(),
         };
-        let profile = w::WebPData {
-            bytes: icc.as_ptr(),
-            size: icc.len(),
-        };
         let mut out = w::WebPData::default();
-        let ok = w::WebPMuxSetImage(mux, &image, 1) == w::WebPMuxError::WEBP_MUX_OK
-            && w::WebPMuxSetChunk(mux, c"ICCP".as_ptr(), &profile, 1)
-                == w::WebPMuxError::WEBP_MUX_OK
-            && w::WebPMuxAssemble(mux, &mut out) == w::WebPMuxError::WEBP_MUX_OK;
+        let mut ok = w::WebPMuxSetImage(mux, &image, 1) == w::WebPMuxError::WEBP_MUX_OK;
+        for (name, data) in chunks {
+            let data = w::WebPData {
+                bytes: data.as_ptr(),
+                size: data.len(),
+            };
+            ok = ok
+                && w::WebPMuxSetChunk(mux, name.as_ptr(), &data, 1) == w::WebPMuxError::WEBP_MUX_OK;
+        }
+        ok = ok && w::WebPMuxAssemble(mux, &mut out) == w::WebPMuxError::WEBP_MUX_OK;
         w::WebPMuxDelete(mux);
         if !ok {
             w::WebPDataClear(&mut out);
-            return Err("WebP: could not add the colour profile".into());
+            return Err("WebP: could not add the colour profile or metadata".into());
         }
         let bytes = std::slice::from_raw_parts(out.bytes, out.size).to_vec();
         w::WebPDataClear(&mut out);
         Ok(bytes)
     }
+}
+
+/// An animated WebP of two frames that looks like the still image: frame 1 is the image,
+/// frame 2 redraws one corner pixel with its own colour (a few dozen bytes). Apps that
+/// only keep animations, like Discord's GIF picker, then accept it.
+fn animated(
+    still: &[u8],
+    rgba: &[u8],
+    img: &Image,
+    meta: &super::meta::Metadata,
+) -> Result<Vec<u8>, String> {
+    // The image's own chunks (ALPH, VP8 or VP8L), without the outer container.
+    let frame1 = image_chunks(still)?;
+    // 1x1 lossless frame with the top-left pixel, drawn without blending: no visible change.
+    let pixel = unsafe {
+        let mut out = std::ptr::null_mut();
+        let size = w::WebPEncodeLosslessRGBA(rgba.as_ptr(), 1, 1, 4, &mut out);
+        if size == 0 || out.is_null() {
+            return Err("WebP: could not make the second frame".into());
+        }
+        let bytes = std::slice::from_raw_parts(out, size).to_vec();
+        w::WebPFree(out.cast());
+        bytes
+    };
+    let frame2 = image_chunks(&pixel)?;
+
+    let (width, height) = (img.width, img.height);
+    let u24 = |v: u32| {
+        [
+            (v & 0xFF) as u8,
+            (v >> 8 & 0xFF) as u8,
+            (v >> 16 & 0xFF) as u8,
+        ]
+    };
+    let mut body = Vec::new();
+    let mut flags = 0x02u8; // animation
+    if img.channels == 4 {
+        flags |= 0x10;
+    }
+    if img.icc.is_some() {
+        flags |= 0x20;
+    }
+    if meta.exif.is_some() {
+        flags |= 0x08;
+    }
+    if meta.xmp.is_some() {
+        flags |= 0x04;
+    }
+    let mut vp8x = vec![flags, 0, 0, 0];
+    vp8x.extend(u24(width - 1));
+    vp8x.extend(u24(height - 1));
+    chunk(&mut body, b"VP8X", &vp8x);
+    if let Some(icc) = &img.icc {
+        chunk(&mut body, b"ICCP", icc);
+    }
+    // Transparent background, loop forever.
+    chunk(&mut body, b"ANIM", &[0, 0, 0, 0, 0, 0]);
+    let frame = |w: u32, h: u32, data: &[u8], blend_off: bool| {
+        let mut f = Vec::new();
+        f.extend(u24(0)); // x / 2
+        f.extend(u24(0)); // y / 2
+        f.extend(u24(w - 1));
+        f.extend(u24(h - 1));
+        f.extend(u24(10_000)); // shown for 10 s
+        f.push(if blend_off { 0x02 } else { 0x00 }); // keep the canvas, no disposal
+        f.extend_from_slice(data);
+        f
+    };
+    chunk(&mut body, b"ANMF", &frame(width, height, &frame1, true));
+    chunk(&mut body, b"ANMF", &frame(1, 1, &frame2, true));
+    if let Some(exif) = &meta.exif {
+        chunk(&mut body, b"EXIF", exif);
+    }
+    if let Some(xmp) = &meta.xmp {
+        chunk(&mut body, b"XMP ", xmp);
+    }
+    let mut out = b"RIFF".to_vec();
+    out.extend(((body.len() + 4) as u32).to_le_bytes());
+    out.extend_from_slice(b"WEBP");
+    out.extend(body);
+    Ok(out)
+}
+
+/// Appends a RIFF chunk, padded to an even length.
+fn chunk(out: &mut Vec<u8>, name: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(name);
+    out.extend((data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
+    if data.len() % 2 == 1 {
+        out.push(0);
+    }
+}
+
+/// The ALPH, VP8 and VP8L chunks of a WebP file, with their headers, in order.
+fn image_chunks(file: &[u8]) -> Result<Vec<u8>, String> {
+    if file.len() < 12 || &file[..4] != b"RIFF" || &file[8..12] != b"WEBP" {
+        return Err("WebP: unexpected file layout".into());
+    }
+    let mut at = 12;
+    let mut out = Vec::new();
+    while at + 8 <= file.len() {
+        let name = &file[at..at + 4];
+        let size = u32::from_le_bytes(file[at + 4..at + 8].try_into().unwrap()) as usize;
+        let end = (at + 8 + size + size % 2).min(file.len());
+        if matches!(name, b"ALPH" | b"VP8 " | b"VP8L") {
+            out.extend_from_slice(&file[at..end]);
+        }
+        at = end;
+    }
+    if out.is_empty() {
+        return Err("WebP: no image data found".into());
+    }
+    Ok(out)
 }

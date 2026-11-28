@@ -30,6 +30,27 @@ pub struct Settings {
     pub epf: i8,
     pub lf_smoothing: i8,
     pub brotli: i8,
+    // Expert. -1 = let the encoder decide.
+    /// Quality of the transparency, separately; None = same as the image.
+    pub alpha_quality: Option<f32>,
+    /// Stores the image at 1/2, 1/4 or 1/8 size and scales it up when decoding.
+    pub resampling: i8,
+    pub keep_invisible: i8,
+    /// 1: progressive images load from the centre outwards.
+    pub center_first: i8,
+    pub predictor: i8,
+    pub tree_learning: i8,
+    pub group_size: i8,
+    pub palette_colors: i16,
+    pub lossy_palette: i8,
+    pub channel_colors_global: i8,
+    pub channel_colors_group: i8,
+    pub color_transform: i8,
+    pub modular_colorspace: i8,
+    pub prev_channels: i8,
+    pub no_perceptual: bool,
+    /// Uses less memory on huge images, at some cost in size.
+    pub buffering: i8,
 }
 
 impl Settings {
@@ -56,6 +77,22 @@ impl Default for Settings {
             epf: -1,
             lf_smoothing: -1,
             brotli: -1,
+            alpha_quality: None,
+            resampling: -1,
+            keep_invisible: -1,
+            center_first: -1,
+            predictor: -1,
+            tree_learning: -1,
+            group_size: -1,
+            palette_colors: -1,
+            lossy_palette: -1,
+            channel_colors_global: -1,
+            channel_colors_group: -1,
+            color_transform: -1,
+            modular_colorspace: -1,
+            prev_channels: -1,
+            no_perceptual: false,
+            buffering: -1,
         }
     }
 }
@@ -358,7 +395,36 @@ fn pixel_format(channels: u8, bits: u8) -> PixelFormat {
     }
 }
 
-pub fn encode(img: &Image, s: &Settings, cancel: &Cancel) -> Result<Vec<u8>> {
+/// Stores EXIF and XMP as boxes. Must come before the image is added.
+fn add_metadata(enc: &Enc, meta: &super::meta::Metadata) -> Result<()> {
+    if meta.is_empty() {
+        return Ok(());
+    }
+    unsafe {
+        enc.ok(JxlEncoderUseContainer(enc.0, 1), "container")?;
+        enc.ok(JxlEncoderUseBoxes(enc.0), "metadata")?;
+        if let Some(exif) = &meta.exif {
+            // The Exif box starts with the offset of the TIFF header: 0.
+            let mut data = vec![0u8; 4];
+            data.extend_from_slice(exif);
+            let r = JxlEncoderAddBox(enc.0, b"Exif".as_ptr(), data.as_ptr(), data.len(), 0);
+            enc.ok(r, "EXIF")?;
+        }
+        if let Some(xmp) = &meta.xmp {
+            let r = JxlEncoderAddBox(enc.0, b"xml ".as_ptr(), xmp.as_ptr(), xmp.len(), 0);
+            enc.ok(r, "XMP")?;
+        }
+        JxlEncoderCloseBoxes(enc.0);
+    }
+    Ok(())
+}
+
+pub fn encode(
+    img: &Image,
+    s: &Settings,
+    meta: &super::meta::Metadata,
+    cancel: &Cancel,
+) -> Result<Vec<u8>> {
     let lossless = s.is_lossless();
     let runner = Runner::new(resolve_threads(s.threads), cancel)?;
     let enc = Enc::new(&runner)?;
@@ -375,6 +441,7 @@ pub fn encode(img: &Image, s: &Settings, cancel: &Cancel) -> Result<Vec<u8>> {
         }
         info.uses_original_profile = lossless as c_int;
         enc.ok(JxlEncoderSetBasicInfo(enc.0, &info), "image info")?;
+        add_metadata(&enc, meta)?;
 
         match &img.icc {
             Some(icc) => {
@@ -402,6 +469,44 @@ pub fn encode(img: &Image, s: &Settings, cancel: &Cancel) -> Result<Vec<u8>> {
             enc.option(fs, EPF, s.epf as i64)?;
             let r = JxlEncoderFrameSettingsSetFloatOption(fs, PHOTON_NOISE, s.photon_noise as f32);
             enc.ok(r, "photon noise")?;
+        }
+        // Expert options: only sent when set, so libjxl's own choice stays otherwise.
+        let expert: [(c_int, i64); 11] = [
+            (2, s.resampling as i64),
+            (12, s.keep_invisible as i64),
+            (13, s.center_first as i64),
+            (26, s.group_size as i64),
+            (27, s.predictor as i64),
+            (29, s.prev_channels as i64),
+            (22, s.palette_colors as i64),
+            (23, s.lossy_palette as i64),
+            (24, s.color_transform as i64),
+            (25, s.modular_colorspace as i64),
+            (34, s.buffering as i64),
+        ];
+        for (id, value) in expert {
+            if value >= 0 {
+                enc.option(fs, id, value)?;
+            }
+        }
+        // These three take a number with decimals.
+        let percentages = [
+            (20, s.channel_colors_global),
+            (21, s.channel_colors_group),
+            (28, s.tree_learning),
+        ];
+        for (id, value) in percentages {
+            if value >= 0 {
+                let r = JxlEncoderFrameSettingsSetFloatOption(fs, id, value as f32);
+                enc.ok(r, "palette or tree setting")?;
+            }
+        }
+        if s.no_perceptual {
+            enc.option(fs, 39, 1)?;
+        }
+        if let Some(q) = s.alpha_quality.filter(|_| img.channels == 4 && !lossless) {
+            let d = JxlEncoderDistanceFromQuality(q);
+            enc.ok(JxlEncoderSetExtraChannelDistance(fs, 0, d), "alpha quality")?;
         }
         if s.progressive {
             enc.option(fs, RESPONSIVE, 1)?;

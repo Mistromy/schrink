@@ -19,6 +19,13 @@ typedef struct {
     int threads;
     /* Encoder options as "key=value" lines, passed to SVT-AV1 or libaom as they are. */
     const char *extra;
+    /* Metadata to store: EXIF (TIFF block) and XMP, each may be empty. */
+    const unsigned char *exif;
+    size_t exif_len;
+    const unsigned char *xmp;
+    size_t xmp_len;
+    /* 1: limited ("TV") range YUV instead of full range. */
+    int limited_range;
 } shim_avif_options;
 
 static void set_message(char *message, int len, const char *text) {
@@ -54,9 +61,17 @@ int shim_avif_encode(const unsigned char *pixels, int width, int height, int cha
         /* Without a colour transform, RGB survives exactly. */
         image->matrixCoefficients = AVIF_MATRIX_COEFFICIENTS_IDENTITY;
     }
-    image->yuvRange = AVIF_RANGE_FULL;
+    image->yuvRange = o->limited_range && !o->lossless ? AVIF_RANGE_LIMITED : AVIF_RANGE_FULL;
     if (icc && icc_len > 0) {
         r = avifImageSetProfileICC(image, icc, icc_len);
+        if (r != AVIF_RESULT_OK) goto image_failed;
+    }
+    if (o->exif && o->exif_len > 0) {
+        r = avifImageSetMetadataExif(image, o->exif, o->exif_len);
+        if (r != AVIF_RESULT_OK) goto image_failed;
+    }
+    if (o->xmp && o->xmp_len > 0) {
+        r = avifImageSetMetadataXMP(image, o->xmp, o->xmp_len);
         if (r != AVIF_RESULT_OK) goto image_failed;
     }
 

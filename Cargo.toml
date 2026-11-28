@@ -23,6 +23,8 @@ libwebp-sys = "0.14"
 oxipng = { version = "10.2", default-features = false, features = ["parallel", "zopfli"] }
 # GPL-3.0: fine for personal use, matters if the app is ever distributed.
 imagequant = "4.4"
+# GIF output (the same version the image crate already uses).
+gif = "0.14"
 # SSIMULACRA2 quality score.
 fast-ssim2 = { version = "0.9", features = ["rayon"] }
 

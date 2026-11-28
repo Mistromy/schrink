@@ -2,7 +2,7 @@
 //! The main settings stay short, like Squoosh; everything else sits one click away in Advanced.
 //! Right-clicking a setting puts it back to its default.
 use crate::{
-    codec::{self, Format, Target, avif, jpeg, jxl, png, webp},
+    codec::{self, Format, Target, avif, gif, jpeg, jxl, meta, png, quant, webp},
     help,
     pixels::{Filter, Resize, Source, scale},
 };
@@ -464,9 +464,107 @@ pub fn format_ui(
         Format::Jxl => jxl_ui(ui, &mut s.jxl, t, &mut s.threads, jpeg_444, last, show),
         Format::Avif => avif_ui(ui, &mut s.avif, t, &mut s.threads, last, show),
         Format::Webp => webp_ui(ui, &mut s.webp, t, last, show),
-        Format::Jpeg => jpeg_ui(ui, &mut s.jpeg, t, last, show),
+        Format::Jpeg => jpeg_ui(ui, &mut s.jpeg, t, jpeg_444.is_some(), last, show),
         Format::Png => png_ui(ui, &mut s.png, show),
+        Format::Gif => gif_ui(ui, &mut s.gif, show),
     }
+    let kinds = [
+        (meta::Keep::AllButLocation, "All except location"),
+        (meta::Keep::All, "All"),
+        (meta::Keep::ColourOnly, "Colour profile only"),
+    ];
+    gated(
+        ui,
+        show,
+        s.format != Format::Gif,
+        "a format other than GIF",
+        |ui| {
+            choice(ui, &mut s.metadata, &kinds, "metadata", help::METADATA)
+                .reset(&mut s.metadata, meta::Keep::default());
+        },
+    );
+}
+
+/// Palette settings, shared by PNG palette reduction and GIF.
+fn palette_ui(ui: &mut egui::Ui, p: &mut quant::Palette, show: bool) {
+    let d = quant::Palette::default();
+    main_slider(ui, &mut p.colors, 2..=256, "colours", help::PALETTE_COLORS)
+        .reset(&mut p.colors, d.colors);
+    main_slider(ui, &mut p.dither, 0.0..=1.0, "dithering", help::PNG_DITHER)
+        .reset(&mut p.dither, d.dither);
+    pinned_colors(ui, &mut p.fixed);
+    let _ = show;
+    ui.collapsing("Palette", |ui| {
+        row(
+            ui,
+            &mut p.quality_max,
+            1..=100,
+            "target quality",
+            help::PALETTE_QUALITY,
+        )
+        .reset(&mut p.quality_max, d.quality_max);
+        row(
+            ui,
+            &mut p.quality_min,
+            0..=100,
+            "minimum quality",
+            help::PALETTE_QUALITY,
+        )
+        .reset(&mut p.quality_min, d.quality_min);
+        row(ui, &mut p.speed, 1..=10, "speed", help::PALETTE_SPEED).reset(&mut p.speed, d.speed);
+        row(
+            ui,
+            &mut p.posterize,
+            0..=4,
+            "posterise",
+            help::PALETTE_POSTERIZE,
+        )
+        .reset(&mut p.posterize, d.posterize);
+    });
+}
+
+/// Colours that must be in the palette: a picker and a hex box each.
+fn pinned_colors(ui: &mut egui::Ui, fixed: &mut Vec<[u8; 4]>) {
+    let line = ui.horizontal(|ui| {
+        name(ui, "pinned colours", help::PALETTE_PINNED);
+        if ui.small_button("Add").clicked() && fixed.len() < 256 {
+            fixed.push([255, 255, 255, 255]);
+        }
+    });
+    if Row::of(ui, line.response.rect).0 {
+        fixed.clear();
+    }
+    let mut remove = None;
+    for (i, c) in fixed.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.color_edit_button_srgba_unmultiplied(c);
+            // The text being typed is kept between frames until it is a valid colour.
+            let id = ui.make_persistent_id(("pinned", i));
+            let mut text = ui
+                .data_mut(|d| d.get_temp::<String>(id))
+                .unwrap_or_else(|| quant::to_hex(*c));
+            let edit = ui.add(TextEdit::singleline(&mut text).desired_width(80.0));
+            if edit.changed()
+                && let Some(v) = quant::parse_hex(&text)
+            {
+                *c = v;
+            }
+            if !edit.has_focus() {
+                text = quant::to_hex(*c);
+            }
+            ui.data_mut(|d| d.insert_temp(id, text));
+            if ui.small_button("Remove").clicked() {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove {
+        fixed.remove(i);
+    }
+}
+
+fn gif_ui(ui: &mut egui::Ui, s: &mut gif::Settings, show: bool) {
+    palette_ui(ui, &mut s.palette, show);
 }
 
 fn jxl_ui(
@@ -549,7 +647,200 @@ fn jxl_ui(
             slider_row(ui, noise, "noise ISO", help::NOISE)
                 .reset(&mut s.photon_noise, d.photon_noise);
         });
+        gated(ui, show, !recompress, "recompression off", |ui| {
+            ui.collapsing("Expert", |ui| jxl_expert(ui, s, &d, show, lossy));
+        });
     });
+}
+
+fn jxl_expert(
+    ui: &mut egui::Ui,
+    s: &mut jxl::Settings,
+    d: &jxl::Settings,
+    show: bool,
+    lossy: bool,
+) {
+    let text = help::JXL_EXPERT;
+    gated(ui, show, lossy, "lossy mode", |ui| {
+        let mut on = s.alpha_quality.is_some();
+        checkbox(
+            ui,
+            &mut on,
+            "Separate transparency quality",
+            help::JXL_ALPHA,
+        )
+        .reset(&mut on, false);
+        if on != s.alpha_quality.is_some() {
+            s.alpha_quality = on.then_some(s.quality);
+        }
+        if let Some(q) = &mut s.alpha_quality {
+            child(ui, show, true, |ui| {
+                row(ui, q, 5.0..=100.0, "transparency quality", help::JXL_ALPHA);
+            });
+        }
+    });
+    let sizes = [
+        (-1, "Auto"),
+        (1, "Full"),
+        (2, "1/2"),
+        (4, "1/4"),
+        (8, "1/8"),
+    ];
+    choice(
+        ui,
+        &mut s.resampling,
+        &sizes,
+        "stored size",
+        help::JXL_RESAMPLING,
+    )
+    .reset(&mut s.resampling, d.resampling);
+    tri(
+        ui,
+        "Keep hidden colours",
+        &mut s.keep_invisible,
+        help::JXL_INVISIBLE,
+        None,
+    )
+    .reset(&mut s.keep_invisible, d.keep_invisible);
+    let orders = [(-1, "Default"), (0, "Top to bottom"), (1, "Centre first")];
+    choice(
+        ui,
+        &mut s.center_first,
+        &orders,
+        "loading order",
+        help::JXL_ORDER,
+    )
+    .reset(&mut s.center_first, d.center_first);
+    let transforms = [(-1, "Default"), (0, "XYB"), (1, "None (RGB)"), (2, "YCbCr")];
+    choice(
+        ui,
+        &mut s.color_transform,
+        &transforms,
+        "colour transform",
+        help::JXL_TRANSFORM,
+    )
+    .reset(&mut s.color_transform, d.color_transform);
+    checkbox(
+        ui,
+        &mut s.no_perceptual,
+        "No perceptual tuning",
+        help::JXL_PERCEPTUAL,
+    )
+    .reset(&mut s.no_perceptual, d.no_perceptual);
+    let buffering = [
+        (-1, "Default"),
+        (0, "Whole image"),
+        (1, "Less"),
+        (2, "Even less"),
+        (3, "Least"),
+    ];
+    choice(
+        ui,
+        &mut s.buffering,
+        &buffering,
+        "memory use",
+        help::JXL_BUFFERING,
+    )
+    .reset(&mut s.buffering, d.buffering);
+    ui.separator();
+    ui.weak("Lossless and Modular mode:");
+    let predictors = [
+        (-1, "Default"),
+        (0, "Zero"),
+        (1, "Left"),
+        (2, "Top"),
+        (3, "Average"),
+        (4, "Select"),
+        (5, "Gradient"),
+        (6, "Weighted"),
+        (7, "Top right"),
+        (8, "Top left"),
+        (9, "Left left"),
+        (10, "Average 1"),
+        (11, "Average 2"),
+        (12, "Average 3"),
+        (13, "Top top"),
+        (14, "Gradient + weighted"),
+        (15, "All (slowest)"),
+    ];
+    choice(
+        ui,
+        &mut s.predictor,
+        &predictors,
+        "predictor",
+        help::JXL_PREDICTOR,
+    )
+    .reset(&mut s.predictor, d.predictor);
+    row_auto(
+        ui,
+        &mut s.tree_learning,
+        -1..=100,
+        "tree learning %",
+        help::JXL_TREE,
+        None,
+    )
+    .reset(&mut s.tree_learning, d.tree_learning);
+    let groups = [
+        (-1, "Default"),
+        (0, "128"),
+        (1, "256"),
+        (2, "512"),
+        (3, "1024"),
+    ];
+    choice(ui, &mut s.group_size, &groups, "group size", text)
+        .reset(&mut s.group_size, d.group_size);
+    row(
+        ui,
+        &mut s.palette_colors,
+        -1..=1024,
+        "palette colours",
+        help::JXL_PALETTE,
+    )
+    .reset(&mut s.palette_colors, d.palette_colors);
+    tri(
+        ui,
+        "Lossy palette",
+        &mut s.lossy_palette,
+        help::JXL_PALETTE,
+        None,
+    )
+    .reset(&mut s.lossy_palette, d.lossy_palette);
+    row_auto(
+        ui,
+        &mut s.channel_colors_global,
+        -1..=100,
+        "channel palette %",
+        help::JXL_PALETTE,
+        None,
+    )
+    .reset(&mut s.channel_colors_global, d.channel_colors_global);
+    row_auto(
+        ui,
+        &mut s.channel_colors_group,
+        -1..=100,
+        "group channel palette %",
+        help::JXL_PALETTE,
+        None,
+    )
+    .reset(&mut s.channel_colors_group, d.channel_colors_group);
+    row_auto(
+        ui,
+        &mut s.modular_colorspace,
+        -1..=41,
+        "colour transform (RCT)",
+        text,
+        None,
+    )
+    .reset(&mut s.modular_colorspace, d.modular_colorspace);
+    row_auto(
+        ui,
+        &mut s.prev_channels,
+        -1..=11,
+        "previous channels",
+        text,
+        None,
+    )
+    .reset(&mut s.prev_channels, d.prev_channels);
 }
 
 fn avif_ui(
@@ -605,6 +896,10 @@ fn avif_ui(
         let depths = [(8, "8-bit"), (10, "10-bit"), (12, "12-bit")];
         choice(ui, &mut s.depth, &depths, "bit depth", help::AVIF_DEPTH)
             .reset(&mut s.depth, d.depth);
+        gated(ui, show, !s.lossless, "lossless off", |ui| {
+            checkbox(ui, &mut s.limited_range, "Limited range", help::AVIF_RANGE)
+                .reset(&mut s.limited_range, d.limited_range);
+        });
         let sharp_ok = lossy && s.subsampling == avif::Subsampling::S420;
         gated(ui, show, sharp_ok, "lossy 4:2:0", |ui| {
             checkbox(ui, &mut s.sharp_yuv, "Sharp YUV", help::SHARP_YUV)
@@ -754,6 +1049,13 @@ fn webp_ui(ui: &mut egui::Ui, s: &mut webp::Settings, target: &mut Target, last:
     }
     main_slider(ui, &mut s.method, 0..=6, "effort", help::WEBP_METHOD)
         .reset(&mut s.method, d.method);
+    checkbox(
+        ui,
+        &mut s.discord,
+        "Animated for Discord",
+        help::WEBP_DISCORD,
+    )
+    .reset(&mut s.discord, d.discord);
 
     ui.collapsing("Advanced", |ui| {
         checkbox(
@@ -819,6 +1121,14 @@ fn webp_ui(ui: &mut egui::Ui, s: &mut webp::Settings, target: &mut Target, last:
                 help::WEBP_PARTITIONS,
             )
             .reset(&mut s.partitions, d.partitions);
+            row(
+                ui,
+                &mut s.partition_limit,
+                0..=100,
+                "partition limit",
+                help::WEBP_PARTITION_LIMIT,
+            )
+            .reset(&mut s.partition_limit, d.partition_limit);
             row(ui, &mut s.qmin, 0..=100, "min quality", help::WEBP_QRANGE)
                 .reset(&mut s.qmin, d.qmin);
             row(ui, &mut s.qmax, 0..=100, "max quality", help::WEBP_QRANGE)
@@ -877,24 +1187,45 @@ fn webp_ui(ui: &mut egui::Ui, s: &mut webp::Settings, target: &mut Target, last:
     });
 }
 
-fn jpeg_ui(ui: &mut egui::Ui, s: &mut jpeg::Settings, target: &mut Target, last: Last, show: bool) {
+/// `jpeg_src`: the source is a JPEG that is not resized, so it can be repacked losslessly.
+fn jpeg_ui(
+    ui: &mut egui::Ui,
+    s: &mut jpeg::Settings,
+    target: &mut Target,
+    jpeg_src: bool,
+    last: Last,
+    show: bool,
+) {
     let d = jpeg::Settings::default();
+    let repack = jpeg_src && s.lossless;
     let encoders = [
         (jpeg::Encoder::MozJpeg, "MozJPEG"),
         (jpeg::Encoder::Jpegli, "jpegli"),
         (jpeg::Encoder::Turbo, "libjpeg-turbo (fast)"),
     ];
-    choice(ui, &mut s.encoder, &encoders, "encoder", help::JPEG_ENCODER)
-        .reset(&mut s.encoder, d.encoder);
-    if s.encoder == jpeg::Encoder::Jpegli && !jpeg::HAS_JPEGLI {
+    gated(ui, show, !repack, "Quality, Size or Score mode", |ui| {
+        choice(ui, &mut s.encoder, &encoders, "encoder", help::JPEG_ENCODER)
+            .reset(&mut s.encoder, d.encoder);
+    });
+    if !repack && s.encoder == jpeg::Encoder::Jpegli && !jpeg::HAS_JPEGLI {
         let red = egui::Color32::LIGHT_RED;
         ui.colored_label(
             red,
             "jpegli is not built in: run fetch_jpegli.py, then rebuild",
         );
     }
+    let lossless = jpeg_src.then_some((&mut s.lossless, help::JPEG_REPACK));
     let (q, dq) = (&mut s.quality, d.quality);
-    quality_ui(ui, target, None, q, 1..=100, dq, help::JPEG_QUALITY, last);
+    quality_ui(
+        ui,
+        target,
+        lossless,
+        q,
+        1..=100,
+        dq,
+        help::JPEG_QUALITY,
+        last,
+    );
     checkbox(
         ui,
         &mut s.progressive,
@@ -902,6 +1233,19 @@ fn jpeg_ui(ui: &mut egui::Ui, s: &mut jpeg::Settings, target: &mut Target, last:
         help::JPEG_PROGRESSIVE,
     )
     .reset(&mut s.progressive, d.progressive);
+    if repack {
+        // Repacking only changes how the data is stored.
+        ui.collapsing("Advanced", |ui| {
+            checkbox(
+                ui,
+                &mut s.arithmetic,
+                "Arithmetic coding",
+                help::JPEG_ARITHMETIC,
+            )
+            .reset(&mut s.arithmetic, d.arithmetic);
+        });
+        return;
+    }
 
     let jpegli = s.encoder == jpeg::Encoder::Jpegli;
     let moz = s.encoder == jpeg::Encoder::MozJpeg;
@@ -997,6 +1341,14 @@ fn jpeg_ui(ui: &mut egui::Ui, s: &mut jpeg::Settings, target: &mut Target, last:
                 help::JPEG_SMOOTHING,
             )
             .reset(&mut s.smoothing, d.smoothing);
+            row(
+                ui,
+                &mut s.restart_rows,
+                0..=64,
+                "restart interval",
+                help::JPEG_RESTART,
+            )
+            .reset(&mut s.restart_rows, d.restart_rows);
         });
         gated(ui, show, moz, "MozJPEG", |ui| {
             let tables = [
@@ -1040,6 +1392,38 @@ fn jpeg_ui(ui: &mut egui::Ui, s: &mut jpeg::Settings, target: &mut Target, last:
                 help::JPEG_DERINGING,
             )
             .reset(&mut s.deringing, d.deringing);
+            ui.collapsing("Expert", |ui| {
+                let text = help::JPEG_EXPERT;
+                tri(ui, "Optimise scans", &mut s.optimize_scans, text, None)
+                    .reset(&mut s.optimize_scans, d.optimize_scans);
+                let modes = [
+                    (-1, "Default"),
+                    (0, "One scan"),
+                    (1, "Per component"),
+                    (2, "Optimised"),
+                ];
+                choice(ui, &mut s.dc_scan_mode, &modes, "DC scans", text)
+                    .reset(&mut s.dc_scan_mode, d.dc_scan_mode);
+                tri(ui, "Lambda weighting", &mut s.lambda_weights, text, None)
+                    .reset(&mut s.lambda_weights, d.lambda_weights);
+                row_auto(ui, &mut s.freq_split, -1..=63, "trellis split", text, None)
+                    .reset(&mut s.freq_split, d.freq_split);
+                let mut custom = s.lambda1.is_some();
+                checkbox(ui, &mut custom, "Custom trellis lambdas", text);
+                if custom != s.lambda1.is_some() {
+                    (s.lambda1, s.lambda2) = if custom {
+                        (Some(14.75), Some(16.5))
+                    } else {
+                        (None, None)
+                    };
+                }
+                if let (Some(l1), Some(l2)) = (&mut s.lambda1, &mut s.lambda2) {
+                    child(ui, show, true, |ui| {
+                        row(ui, l1, 8.0..=24.0, "lambda 1", text);
+                        row(ui, l2, 8.0..=24.0, "lambda 2", text);
+                    });
+                }
+            });
         });
     });
 }
@@ -1055,16 +1439,62 @@ fn png_ui(ui: &mut egui::Ui, s: &mut png::Settings, show: bool) {
     )
     .reset(&mut s.reduce_palette, d.reduce_palette);
     child(ui, show, s.reduce_palette, |ui| {
-        main_slider(ui, &mut s.colors, 2..=256, "colours", help::PNG_PALETTE)
-            .reset(&mut s.colors, d.colors);
-        main_slider(ui, &mut s.dither, 0.0..=1.0, "dithering", help::PNG_DITHER)
-            .reset(&mut s.dither, d.dither);
+        palette_ui(ui, &mut s.palette, show)
     });
     ui.collapsing("Advanced", |ui| {
         checkbox(ui, &mut s.interlace, "Interlaced", help::PNG_INTERLACE)
             .reset(&mut s.interlace, d.interlace);
         checkbox(ui, &mut s.zopfli, "Zopfli (very slow)", help::PNG_ZOPFLI)
             .reset(&mut s.zopfli, d.zopfli);
+        child(ui, show, s.zopfli, |ui| {
+            row(
+                ui,
+                &mut s.zopfli_iterations,
+                1..=100,
+                "iterations",
+                help::PNG_ZOPFLI,
+            )
+            .reset(&mut s.zopfli_iterations, d.zopfli_iterations);
+        });
+        use png::Filters as F;
+        let filters = [
+            (F::Auto, "Auto (per effort)"),
+            (F::None, "None"),
+            (F::Sub, "Sub"),
+            (F::Up, "Up"),
+            (F::Average, "Average"),
+            (F::Paeth, "Paeth"),
+            (F::MinSum, "MinSum"),
+            (F::Entropy, "Entropy"),
+            (F::Bigrams, "Bigrams"),
+            (F::BigEnt, "BigEnt"),
+            (F::Brute, "Brute (slow)"),
+        ];
+        choice(ui, &mut s.filters, &filters, "filters", help::PNG_FILTERS)
+            .reset(&mut s.filters, d.filters);
+        checkbox(
+            ui,
+            &mut s.optimize_alpha,
+            "Clean transparent pixels",
+            help::PNG_ALPHA,
+        )
+        .reset(&mut s.optimize_alpha, d.optimize_alpha);
+        let text = help::PNG_REDUCTIONS;
+        checkbox(ui, &mut s.bit_depth_reduction, "Reduce bit depth", text)
+            .reset(&mut s.bit_depth_reduction, d.bit_depth_reduction);
+        checkbox(ui, &mut s.color_type_reduction, "Reduce colour type", text)
+            .reset(&mut s.color_type_reduction, d.color_type_reduction);
+        checkbox(ui, &mut s.palette_reduction, "Reduce palette size", text)
+            .reset(&mut s.palette_reduction, d.palette_reduction);
+        checkbox(ui, &mut s.grayscale_reduction, "Reduce to greyscale", text)
+            .reset(&mut s.grayscale_reduction, d.grayscale_reduction);
+        checkbox(
+            ui,
+            &mut s.scale_16,
+            "16 bits to 8 (lossy)",
+            help::PNG_SCALE16,
+        )
+        .reset(&mut s.scale_16, d.scale_16);
     });
 }
 

@@ -32,6 +32,17 @@ pub const HAS_JPEGLI: bool = cfg!(has_jpegli);
 
 #[derive(Clone, PartialEq)]
 pub struct Settings {
+    /// For a JPEG source: repack it without decoding (every pixel stays the same).
+    pub lossless: bool,
+    /// A restart marker every n rows of 8x8 blocks (0 none): a damaged file loses less.
+    pub restart_rows: u16,
+    // MozJPEG expert, -1 / None = MozJPEG's default.
+    pub optimize_scans: i8,
+    pub dc_scan_mode: i8,
+    pub lambda1: Option<f32>,
+    pub lambda2: Option<f32>,
+    pub freq_split: i8,
+    pub lambda_weights: i8,
     pub quality: u8,
     pub encoder: Encoder,
     /// jpegli: code in the XYB colour space. Smaller, but needs colour management to show right.
@@ -66,6 +77,14 @@ impl Default for Settings {
     /// Squoosh's defaults.
     fn default() -> Self {
         Self {
+            lossless: false,
+            restart_rows: 0,
+            optimize_scans: -1,
+            dc_scan_mode: -1,
+            lambda1: None,
+            lambda2: None,
+            freq_split: -1,
+            lambda_weights: -1,
             quality: 75,
             encoder: if HAS_JPEGLI {
                 Encoder::Jpegli
@@ -116,6 +135,13 @@ struct Options {
     subsampling: c_int,
     chroma_quality: c_int,
     force_baseline: c_int,
+    restart_rows: c_int,
+    optimize_scans: c_int,
+    dc_scan_mode: c_int,
+    lambda1: f32,
+    lambda2: f32,
+    freq_split: c_int,
+    lambda_weights: c_int,
 }
 
 unsafe extern "C" {
@@ -132,6 +158,47 @@ unsafe extern "C" {
         message_len: c_int,
     ) -> c_int;
     fn shim_jpeg_free(buffer: *mut u8);
+    fn shim_jpeg_repack(
+        input: *const u8,
+        input_len: c_ulong,
+        progressive: c_int,
+        arithmetic: c_int,
+        out: *mut *mut u8,
+        out_len: *mut c_ulong,
+        message: *mut c_char,
+        message_len: c_int,
+    ) -> c_int;
+}
+
+/// Repacks a JPEG losslessly (every pixel stays the same): optimised Huffman tables and,
+/// if chosen, progressive scans. Its metadata is kept as `keep` says; the EXIF orientation
+/// stays, since the pixels are not turned.
+pub fn repack(jpeg: &[u8], s: &Settings, keep: super::meta::Keep) -> Result<Vec<u8>, String> {
+    let mut out = std::ptr::null_mut();
+    let mut out_len: c_ulong = 0;
+    let mut message = [0 as c_char; 200];
+    let r = unsafe {
+        shim_jpeg_repack(
+            jpeg.as_ptr(),
+            jpeg.len() as c_ulong,
+            s.progressive as c_int,
+            s.arithmetic as c_int,
+            &mut out,
+            &mut out_len,
+            message.as_mut_ptr(),
+            message.len() as c_int,
+        )
+    };
+    if r != 0 || out.is_null() {
+        return Err(format!("JPEG repack: {}", super::c_message(&message)));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(out, out_len as usize) }.to_vec();
+    unsafe { shim_jpeg_free(out) };
+    let kept = super::meta::filter_jpeg(jpeg, keep);
+    Ok(super::meta::with_segments(
+        &bytes,
+        &super::meta::jpeg_segments(&kept),
+    ))
 }
 
 #[repr(C)]
@@ -209,7 +276,12 @@ fn encode_jpegli(img: &Image, rgb: &[u8], s: &Settings) -> Result<Vec<u8>, Strin
     }
 }
 
-pub fn encode(img: &Image, s: &Settings) -> Result<Vec<u8>, String> {
+pub fn encode(img: &Image, s: &Settings, meta: &super::meta::Metadata) -> Result<Vec<u8>, String> {
+    let bytes = encode_pixels(img, s)?;
+    Ok(super::meta::into_jpeg(&bytes, meta))
+}
+
+fn encode_pixels(img: &Image, s: &Settings) -> Result<Vec<u8>, String> {
     // JPEG has no alpha: transparent areas become white.
     let rgb = img.to_rgb8_on_white();
     if s.encoder == Encoder::Jpegli {
@@ -234,6 +306,13 @@ pub fn encode(img: &Image, s: &Settings) -> Result<Vec<u8>, String> {
         subsampling: s.subsampling as c_int,
         chroma_quality: s.chroma_quality.map_or(-1, c_int::from),
         force_baseline: s.force_baseline as c_int,
+        restart_rows: s.restart_rows as c_int,
+        optimize_scans: s.optimize_scans as c_int,
+        dc_scan_mode: s.dc_scan_mode as c_int,
+        lambda1: s.lambda1.unwrap_or(-1.0),
+        lambda2: s.lambda2.unwrap_or(-1.0),
+        freq_split: s.freq_split as c_int,
+        lambda_weights: s.lambda_weights as c_int,
     };
     let icc = img.icc.as_deref().unwrap_or(&[]);
     let mut out = std::ptr::null_mut();

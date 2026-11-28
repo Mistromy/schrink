@@ -324,8 +324,8 @@ Nearest: copies pixels without blending. For pixel art only.";
 
 pub const FORMAT: &str = "\
 Original: the same format as the opened file, for example to only resize it. PNG and other \
-lossless sources stay lossless; JPEG, WebP and AVIF are encoded again with the settings below. \
-Formats this app cannot write (GIF, BMP, TIFF and others) become PNG.
+lossless sources stay lossless; JPEG, WebP, AVIF and GIF are encoded again with the settings \
+below. Formats this app cannot write (BMP, TIFF and others) become PNG.
 
 JPEG XL: the most capable format. Best for photos at high quality, lossless, and repacking \
 existing JPEGs. Browser support is still incomplete.
@@ -339,6 +339,9 @@ WebP: supported everywhere on the web. Better than JPEG, behind AVIF and JPEG XL
 JPEG: works everywhere. Encoded with MozJPEG, or in its libjpeg-turbo mode for speed.
 
 PNG: lossless, works everywhere. Best for screenshots and graphics, large for photos.
+
+GIF: up to 256 colours, works everywhere. For simple graphics and places that only take \
+GIF; photos lose a lot. Still images only.
 
 Every format remembers its own settings when you switch.";
 
@@ -662,3 +665,150 @@ Score: the smallest file whose SSIMULACRA2 score reaches this value. For the sam
 The targets only move the quality setting; everything else stays as you set it. The quality they settle on shows under the slider, and switching back to Quality keeps it.
 
 A target encodes several times, adjusting the quality from the previous results, and usually settles in 3 to 6 encodes, so it takes that many times longer than one encode. Cancel works as usual.";
+
+pub const METADATA: &str = "\
+What to copy from the original besides the pixels.
+
+All except location: camera, lens, date, exposure, copyright, edit history and the like; GPS \
+position is removed. The default, so photos can be shared without revealing where they were \
+taken.
+All: everything, including GPS position.
+Colour profile only: no EXIF or XMP at all, the smallest files. The colour profile always \
+stays, since colours would change without it.
+
+The rotation tag is set to upright whenever the pixels were already turned upright, so \
+viewers do not turn the image twice. Metadata is read from JPEG, PNG, WebP and TIFF files.";
+
+pub const JPEG_REPACK: &str = "\
+Lossless: repacks the JPEG without decoding it, like jpegtran. Every pixel stays exactly the \
+same; only how the data is stored changes: optimised Huffman tables, and progressive scans if \
+Progressive is on (MozJPEG then searches for the smallest scan layout).
+
+Typically 2 to 15% smaller, more for files from cameras and phones. Metadata follows the \
+Metadata setting; the rotation tag stays, since the pixels are not turned.
+
+Only for a JPEG source that is not resized. For about 20% more, JPEG XL can repack a JPEG \
+losslessly too, but needs a JPEG XL viewer.";
+
+pub const PALETTE_COLORS: &str = "\
+The most colours the image may use, 2 to 256. Fewer colours make a smaller file; flat \
+graphics often look the same with 16 to 64, photos need dithering below about 128.";
+
+pub const PALETTE_QUALITY: &str = "\
+Target quality (0-100): stops adding colours once this is reached, which can give a smaller \
+file than always using the full count.
+
+Minimum quality: if even the full count of colours cannot reach it, the encode fails with a \
+message instead of producing a poor image. 0 accepts anything.";
+
+pub const PALETTE_SPEED: &str = "\
+1 is slowest and finds the best palette; 10 is fastest. The default 4 is a good balance.";
+
+pub const PALETTE_POSTERIZE: &str = "\
+Drops this many of the lowest bits of each colour channel before choosing the palette: \
+fewer, flatter shades. For pixel art, flat graphics, or screens with few colours. 0 keeps \
+full precision.";
+
+pub const PALETTE_PINNED: &str = "\
+Colours that must be in the palette, exactly. The remaining colours are chosen \
+automatically. Use it to keep a logo, brand or background colour exact, or to steer the \
+result when using very few colours.
+
+Click the swatch for a colour picker, or type a hex value (#rrggbb, or #rrggbbaa with \
+transparency). Pin as many colours as the count allows to use your own palette entirely.";
+
+pub const AVIF_RANGE: &str = "\
+Limited range stores brightness as 16-235 instead of 0-255, like video. Some video tools \
+expect it; for still images full range keeps more shades and is the better choice.";
+
+pub const WEBP_DISCORD: &str = "\
+Makes the file a two-frame animation that looks exactly like the still image: the second \
+frame repaints one corner pixel with its own colour, adding a few dozen bytes.
+
+Discord only lets animated images be added to the GIF picker, so this lets a still WebP be \
+saved there. Other apps show it as the normal image.";
+
+pub const WEBP_PARTITION_LIMIT: &str = "\
+0-100. Allows the encoder to drop some detail in places where the image's first data \
+section would otherwise overflow, which can happen with very large, very detailed images at \
+high quality. 0 never drops anything.";
+
+pub const JPEG_RESTART: &str = "\
+Adds a restart marker every this many rows of 8x8 blocks. A damaged or cut-off file then \
+loses only the rows after the damage up to the next marker, instead of everything after it. \
+Costs a little size. 0 adds none.";
+
+pub const JPEG_EXPERT: &str = "\
+MozJPEG fine-tuning; the defaults are tuned already, so change these only to experiment.
+
+Optimise scans: searches for the progressive scan layout that gives the smallest file.
+DC scans: how the first (brightness average) scan is split up.
+Lambda weighting and trellis lambdas: how trellis quantisation weighs size against error.
+Trellis split: the frequency where trellis treats detail differently.";
+
+pub const PNG_FILTERS: &str = "\
+How each row is prepared before compression. Auto tries the set that suits the effort level. \
+A single filter (None, Sub, Up, Average, Paeth) is fastest; MinSum, Entropy, Bigrams and \
+BigEnt pick one per row by a rule; Brute tries them all per row and is slow but often \
+smallest.";
+
+pub const PNG_ALPHA: &str = "\
+Fully transparent pixels still store a colour that is never shown. This gives them whatever \
+colour compresses best. The image looks exactly the same; only tools that read those hidden \
+colours would notice.";
+
+pub const PNG_REDUCTIONS: &str = "\
+Lossless changes oxipng tries when they make the file smaller: fewer bits per channel when \
+the values allow it, RGB to greyscale when every pixel is grey, dropping an unused alpha \
+channel, or a smaller palette. On by default; turn one off to keep that property of the \
+file.";
+
+pub const PNG_SCALE16: &str = "\
+Lossy: images with 16 bits per channel are reduced to 8. Halves the data; the difference is \
+invisible on normal screens but matters for further editing.";
+
+pub const JXL_EXPERT: &str = "\
+libjxl's fine-tuning. Defaults (Auto, -1) let the encoder decide, which is usually best.";
+
+pub const JXL_ALPHA: &str = "\
+A separate quality for transparency. Edges of cut-outs often need less precision than the \
+colours, so a lower value saves space; logos with soft shadows may need more.";
+
+pub const JXL_RESAMPLING: &str = "\
+Stores the image at a fraction of its size and scales it up when decoding. Much smaller for \
+very low quality, blurry otherwise. Auto uses it only at very low quality.";
+
+pub const JXL_INVISIBLE: &str = "\
+Keeps the colour of fully transparent pixels. Off lets the encoder change them for a smaller \
+file; they are not visible either way.";
+
+pub const JXL_ORDER: &str = "\
+The order in which a progressive image loads: top to bottom, or from the centre outwards so \
+the middle sharpens first.";
+
+pub const JXL_TRANSFORM: &str = "\
+The colour space used internally. XYB, the default for lossy, matches human vision. None \
+stores RGB directly; YCbCr is for data that is already YCbCr.";
+
+pub const JXL_PERCEPTUAL: &str = "\
+Turns off the encoder's tuning for human vision, so the error is spread evenly. For images \
+that will be analysed by software rather than looked at.";
+
+pub const JXL_BUFFERING: &str = "\
+Encodes the image in parts to use less memory, at some cost in size and speed. For very \
+large images on PCs with little memory.";
+
+pub const JXL_PREDICTOR: &str = "\
+How Modular mode (used for lossless) guesses each pixel from its neighbours; only the \
+difference is stored. Gradient suits photos, Weighted many images, All tries everything \
+(slowest).";
+
+pub const JXL_TREE: &str = "\
+How many pixels (in %) are used to learn how to group them for compression. More is slower \
+and usually smaller. 0 is fastest to encode and decode.";
+
+pub const JXL_PALETTE: &str = "\
+Palette options for Modular mode. Images with few colours compress better as a palette: \
+palette colours sets the limit for the whole image (0 turns it off), the channel palette \
+percentages decide when single channels get one. Lossy palette allows a slightly lossy \
+palette for near-lossless results.";

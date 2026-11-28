@@ -32,7 +32,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 ;SetupArchitecture=x64
 DisableProgramGroupPage=yes
 LicenseFile=D:\HAX\schrink\LICENSE.txt
-InfoBeforeFile=D:\HAX\schrink\README.md
+; InfoBeforeFile=D:\HAX\schrink\README.md
 ; Uncomment the following line to run in non administrative install mode (install for current user only).
 ;PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog

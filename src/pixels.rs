@@ -187,12 +187,15 @@ pub struct Source {
     pub image: Image,
     pub preview: Preview,
     pub notes: Vec<String>,
+    /// EXIF and XMP, to copy into results.
+    pub meta: crate::codec::meta::Metadata,
 }
 
 pub fn open(path: &Path, limit: u32, cancel: &Cancel) -> Result<Source, String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let file_size = bytes.len();
     let mut notes = Vec::new();
+    let mut meta = crate::codec::meta::Metadata::default();
 
     let is_jxl = bytes.starts_with(&[0xff, 0x0a]) || bytes.get(4..8) == Some(&b"JXL "[..]);
     let brand = bytes.get(8..12);
@@ -207,7 +210,7 @@ pub fn open(path: &Path, limit: u32, cancel: &Cancel) -> Result<Source, String> 
         image.drop_opaque_alpha();
         (image, false, ".avif".to_owned())
     } else {
-        decode_other(&bytes, &mut details, &mut notes).map_err(|e| e.to_string())?
+        decode_other(&bytes, &mut details, &mut notes, &mut meta).map_err(|e| e.to_string())?
     };
     if is_jpeg && let Some(line) = jpeg_details(&bytes) {
         details.push(line);
@@ -243,6 +246,7 @@ pub fn open(path: &Path, limit: u32, cancel: &Cancel) -> Result<Source, String> 
         image,
         preview,
         notes,
+        meta,
     })
 }
 
@@ -250,6 +254,7 @@ fn decode_other(
     bytes: &[u8],
     details: &mut Vec<String>,
     notes: &mut Vec<String>,
+    meta: &mut crate::codec::meta::Metadata,
 ) -> image::ImageResult<(Image, bool, String)> {
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     reader.no_limits();
@@ -268,8 +273,10 @@ fn decode_other(
     let icc = decoder.icc_profile().ok().flatten();
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     details.push(format!("Stored as {:?}", decoder.original_color_type()));
-    let exif = decoder.exif_metadata().ok().flatten().is_some();
-    let xmp = decoder.xmp_metadata().ok().flatten().is_some();
+    let exif_data = decoder.exif_metadata().ok().flatten();
+    let xmp_data = decoder.xmp_metadata().ok().flatten();
+    let (exif, xmp) = (exif_data.is_some(), xmp_data.is_some());
+    *meta = crate::codec::meta::Metadata::new(exif_data, xmp_data);
     details.push(match (exif, xmp) {
         (true, true) => "Metadata: EXIF, XMP".into(),
         (true, false) => "Metadata: EXIF".into(),

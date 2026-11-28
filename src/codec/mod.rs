@@ -1,9 +1,12 @@
 //! Output formats: one settings struct per format, and one place that picks the encoder.
 pub mod avif;
+pub mod gif;
 pub mod jpeg;
 pub mod jxl;
 mod jxl_sys;
+pub mod meta;
 pub mod png;
+pub mod quant;
 pub mod score;
 pub mod webp;
 
@@ -28,15 +31,17 @@ pub enum Format {
     Webp,
     Jpeg,
     Png,
+    Gif,
 }
 
 impl Format {
-    pub const ALL: [Format; 5] = [
+    pub const ALL: [Format; 6] = [
         Format::Webp,
         Format::Avif,
         Format::Jxl,
         Format::Jpeg,
         Format::Png,
+        Format::Gif,
     ];
 
     pub fn name(self) -> &'static str {
@@ -46,6 +51,7 @@ impl Format {
             Format::Webp => "WebP",
             Format::Jpeg => "JPEG",
             Format::Png => "PNG",
+            Format::Gif => "GIF",
         }
     }
 
@@ -57,6 +63,7 @@ impl Format {
             ".webp" => Format::Webp,
             ".avif" => Format::Avif,
             ".jxl" => Format::Jxl,
+            ".gif" => Format::Gif,
             _ => Format::Png,
         }
     }
@@ -69,6 +76,7 @@ impl Format {
             Format::Webp => "webp",
             Format::Jpeg => "jpg",
             Format::Png => "png",
+            Format::Gif => "gif",
         }
     }
 }
@@ -84,11 +92,14 @@ pub struct Settings {
     pub target: Target,
     /// Compute the SSIMULACRA2 score of the result.
     pub measure: bool,
+    /// Which EXIF and XMP data to keep.
+    pub metadata: meta::Keep,
     pub jxl: jxl::Settings,
     pub avif: avif::Settings,
     pub webp: webp::Settings,
     pub jpeg: jpeg::Settings,
     pub png: png::Settings,
+    pub gif: gif::Settings,
 }
 
 impl Default for Settings {
@@ -99,11 +110,13 @@ impl Default for Settings {
             threads: 0,
             target: Target::Off,
             measure: true,
+            metadata: meta::Keep::default(),
             jxl: jxl::Settings::default(),
             avif: avif::Settings::default(),
             webp: webp::Settings::default(),
             jpeg: jpeg::Settings::default(),
             png: png::Settings::default(),
+            gif: gif::Settings::default(),
         }
     }
 }
@@ -156,17 +169,22 @@ impl Settings {
                     jpeg::Encoder::Turbo => "turbo",
                     jpeg::Encoder::Jpegli => "jpegli",
                 };
-                format!(".jpg q{} · {mode}", s.quality)
+                if s.lossless && jpeg_input {
+                    ".jpg lossless repack".to_owned()
+                } else {
+                    format!(".jpg q{} · {mode}", s.quality)
+                }
             }
             Format::Png => {
                 let s = &self.png;
                 let colors = if s.reduce_palette {
-                    format!(" · {} colours", s.colors)
+                    format!(" · {} colours", s.palette.colors)
                 } else {
                     String::new()
                 };
                 format!(".png o{}{colors}", s.level)
             }
+            Format::Gif => format!(".gif {} colours", self.gif.palette.colors),
         }
     }
 }
@@ -181,7 +199,9 @@ impl Settings {
             }
             Format::Avif if !self.avif.lossless => Some((self.avif.quality as f32, 0.0, 99.0)),
             Format::Webp if !self.webp.lossless => Some((self.webp.quality, 0.0, 100.0)),
-            Format::Jpeg => Some((self.jpeg.quality as f32, 1.0, 100.0)),
+            Format::Jpeg if !(self.jpeg.lossless && jpeg.is_some()) => {
+                Some((self.jpeg.quality as f32, 1.0, 100.0))
+            }
             _ => None,
         }
     }
@@ -196,6 +216,7 @@ impl Settings {
             threads: self.threads,
             target: self.target,
             measure: self.measure,
+            metadata: self.metadata,
             ..Settings::default()
         };
         match self.format {
@@ -204,6 +225,7 @@ impl Settings {
             Format::Webp => e.webp = self.webp.clone(),
             Format::Jpeg => e.jpeg = self.jpeg.clone(),
             Format::Png => e.png = self.png.clone(),
+            Format::Gif => e.gif = self.gif.clone(),
         }
         e
     }
@@ -216,7 +238,7 @@ impl Settings {
             Format::Avif => s.avif.quality = q.round() as u8,
             Format::Webp => s.webp.quality = q.round(),
             Format::Jpeg => s.jpeg.quality = q.round() as u8,
-            Format::Png => {}
+            Format::Png | Format::Gif => {}
         }
         s
     }
@@ -224,9 +246,11 @@ impl Settings {
 
 /// Encodes `img`. `jpeg` is the original file when the source was a JPEG and was not resized.
 /// Returns the file and whether a recompressed JPEG was rebuilt and matched.
+/// `meta`: the source's metadata, already prepared for `s.metadata`.
 pub fn encode(
     img: &Image,
     jpeg: Option<&[u8]>,
+    meta: &meta::Metadata,
     s: &Settings,
     cancel: &Cancel,
 ) -> Result<(Vec<u8>, bool), String> {
@@ -236,18 +260,25 @@ pub fn encode(
             let mut js = s.jxl.clone();
             js.threads = s.threads;
             if let Some(j) = jpeg.filter(|_| s.recompresses(jpeg)) {
-                let bytes = jxl::recompress_jpeg(j, &js, cancel)?;
+                // The JPEG with its metadata kept, scrubbed or dropped; that version is what
+                // the JPEG XL file rebuilds exactly.
+                let j = meta::filter_jpeg(j, s.metadata);
+                let bytes = jxl::recompress_jpeg(&j, &js, cancel)?;
                 if jxl::reconstruct_jpeg(&bytes, s.threads, cancel)? != j {
                     return Err("check failed: the rebuilt JPEG differs from the original".into());
                 }
                 return Ok((bytes, true));
             }
-            jxl::encode(img, &js, cancel)?
+            jxl::encode(img, &js, meta, cancel)?
         }
-        Format::Avif => avif::encode(img, &s.avif, threads)?,
-        Format::Webp => webp::encode(img, &s.webp)?,
-        Format::Jpeg => jpeg::encode(img, &s.jpeg)?,
-        Format::Png => png::encode(img, &s.png)?,
+        Format::Avif => avif::encode(img, &s.avif, threads, meta)?,
+        Format::Webp => webp::encode(img, &s.webp, meta)?,
+        Format::Jpeg => match jpeg.filter(|_| s.jpeg.lossless) {
+            Some(j) => jpeg::repack(j, &s.jpeg, s.metadata)?,
+            None => jpeg::encode(img, &s.jpeg, meta)?,
+        },
+        Format::Png => png::encode(img, &s.png, meta)?,
+        Format::Gif => gif::encode(img, &s.gif)?,
     };
     Ok((bytes, false))
 }
@@ -264,7 +295,7 @@ pub fn decode(
     match format {
         Format::Jxl => jxl::decode(bytes, target_icc, threads, cancel),
         Format::Avif => avif::decode(bytes, jxl::resolve_threads(threads)),
-        Format::Webp | Format::Jpeg | Format::Png => pixels::decode_simple(bytes),
+        Format::Webp | Format::Jpeg | Format::Png | Format::Gif => pixels::decode_simple(bytes),
     }
 }
 

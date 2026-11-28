@@ -131,6 +131,21 @@ unsafe extern "C" {
         size: usize,
     ) -> Status;
     pub fn JxlEncoderCloseInput(enc: *mut c_void);
+    pub fn JxlEncoderUseContainer(enc: *mut c_void, on: c_int) -> Status;
+    pub fn JxlEncoderUseBoxes(enc: *mut c_void) -> Status;
+    pub fn JxlEncoderAddBox(
+        enc: *mut c_void,
+        kind: *const u8,
+        contents: *const u8,
+        size: usize,
+        compress: c_int,
+    ) -> Status;
+    pub fn JxlEncoderCloseBoxes(enc: *mut c_void);
+    pub fn JxlEncoderSetExtraChannelDistance(
+        fs: *mut c_void,
+        index: usize,
+        distance: f32,
+    ) -> Status;
     pub fn JxlEncoderProcessOutput(
         enc: *mut c_void,
         next: *mut *mut u8,

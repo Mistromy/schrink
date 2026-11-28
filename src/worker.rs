@@ -265,13 +265,15 @@ fn encode(
         .as_deref()
         .filter(|_| resized.is_none() && cropped.is_none());
     let icc = src.image.icc.as_deref();
+    // The pixels are already turned upright (EXIF orientation), so the copy must say so.
+    let meta = src.meta.prepared(s.metadata, true);
 
     let run = |q: Option<f32>, with_score: bool| -> Result<Try, String> {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
         let settings = q.map_or_else(|| s.clone(), |q| s.with_quality(q));
-        let (bytes, verified) = codec::encode(image, jpeg, &settings, cancel)?;
+        let (bytes, verified) = codec::encode(image, jpeg, &meta, &settings, cancel)?;
         let (decoded, decode_time, score) = if with_score {
             let started = Instant::now();
             let d = codec::decode(&bytes, s.format, icc, s.threads, cancel)?;
@@ -579,6 +581,193 @@ mod tests {
     #[test]
     fn original_format() {
         assert!(Format::of_kind(".jpeg") == Format::Jpeg);
-        assert!(Format::of_kind(".gif") == Format::Png);
+        assert!(Format::of_kind(".gif") == Format::Gif);
+        assert!(Format::of_kind(".bmp") == Format::Png);
+    }
+}
+
+#[cfg(test)]
+mod feature_tests {
+    //! Metadata, lossless JPEG repacking, GIF, the Discord WebP and the expert settings.
+    use super::*;
+    use crate::codec::{
+        meta::{self, Keep},
+        quant,
+    };
+
+    const LIMIT: u32 = 8192;
+
+    /// A photo-like JPEG with EXIF (orientation 6, GPS latitude 50/1 4/1 1234/100), opened.
+    fn jpeg_with_exif(name: &str) -> Arc<Source> {
+        let (w, h) = (64u32, 48u32);
+        let rgb: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                [(x * 3) as u8, (y * 4) as u8, 120 + ((x + y) % 7) as u8]
+            })
+            .collect();
+        let mut plain = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut plain, 92)
+            .encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let exif = meta::Metadata::new(Some(meta::sample_exif()), None);
+        let with_exif = meta::into_jpeg(&plain, &exif);
+        let dir = std::env::temp_dir().join("schrink-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{name}.jpg"));
+        std::fs::write(&path, with_exif).unwrap();
+        Arc::new(pixels::open(&path, LIMIT, &Cancel::default()).unwrap())
+    }
+
+    fn run(src: &Arc<Source>, s: &codec::Settings) -> Encoded {
+        encode(src, s, &Resize::default(), None, LIMIT, &Cancel::default())
+            .map(|(e, _)| e)
+            .unwrap_or_else(|e| panic!("{}: {e}", s.describe(true)))
+    }
+
+    fn settings(format: Format, keep: Keep) -> codec::Settings {
+        codec::Settings {
+            format,
+            metadata: keep,
+            measure: false,
+            ..Default::default()
+        }
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// The latitude values 1234/100, as stored in the sample EXIF.
+    fn latitude() -> Vec<u8> {
+        [1234u32.to_le_bytes(), 100u32.to_le_bytes()].concat()
+    }
+
+    #[test]
+    fn metadata_in_every_format() {
+        let src = jpeg_with_exif("meta");
+        assert!(src.meta.exif.is_some(), "EXIF read from the source");
+        let mut formats = vec![Format::Webp, Format::Avif, Format::Png, Format::Jpeg];
+        // JPEG XL from a JPEG would recompress it; turn that off to test pixel encoding.
+        formats.push(Format::Jxl);
+        for f in formats {
+            let mut all = settings(f, Keep::All);
+            all.jxl.recompress_jpeg = false;
+            let mut no_gps = settings(f, Keep::AllButLocation);
+            no_gps.jxl.recompress_jpeg = false;
+            let mut none = settings(f, Keep::ColourOnly);
+            none.jxl.recompress_jpeg = false;
+            let a = run(&src, &all).bytes;
+            let b = run(&src, &no_gps).bytes;
+            let c = run(&src, &none).bytes;
+            assert!(
+                contains(&a, &latitude()),
+                "{}: location kept with All",
+                f.name()
+            );
+            assert!(contains(&b, b"II*\0"), "{}: EXIF kept", f.name());
+            assert!(!contains(&b, &latitude()), "{}: location removed", f.name());
+            assert!(!contains(&c, b"II*\0"), "{}: EXIF dropped", f.name());
+        }
+    }
+
+    #[test]
+    fn jpeg_xl_recompression_follows_metadata() {
+        let src = jpeg_with_exif("jxl-meta");
+        let e = run(&src, &settings(Format::Jxl, Keep::AllButLocation));
+        assert!(e.verified);
+        let rebuilt = codec::jxl::reconstruct_jpeg(&e.bytes, 0, &Cancel::default()).unwrap();
+        assert!(contains(&rebuilt, b"Exif\0\0") && !contains(&rebuilt, &latitude()));
+    }
+
+    #[test]
+    fn lossless_jpeg_repack() {
+        let src = jpeg_with_exif("repack");
+        let original = src.jpeg.clone().unwrap();
+        for progressive in [false, true] {
+            let mut s = settings(Format::Jpeg, Keep::AllButLocation);
+            s.jpeg.lossless = true;
+            s.jpeg.progressive = progressive;
+            let e = run(&src, &s);
+            let before = pixels::decode_simple(&original).unwrap();
+            let after = pixels::decode_simple(&e.bytes).unwrap();
+            assert!(
+                before.data == after.data,
+                "pixels unchanged (progressive {progressive})"
+            );
+            assert!(contains(&e.bytes, b"Exif\0\0") && !contains(&e.bytes, &latitude()));
+            // The rotation tag stays: the pixels were not turned.
+            assert!(contains(&e.bytes, &[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0]));
+        }
+    }
+
+    #[test]
+    fn gif_with_pinned_colour() {
+        let src = jpeg_with_exif("gif");
+        let mut s = settings(Format::Gif, Keep::All);
+        s.gif.palette.colors = 8;
+        s.gif.palette.fixed = vec![quant::parse_hex("#123456").unwrap()];
+        let e = run(&src, &s);
+        assert!(e.bytes.starts_with(b"GIF89a") || e.bytes.starts_with(b"GIF87a"));
+        assert!(
+            contains(&e.bytes, &[0x12, 0x34, 0x56]),
+            "pinned colour in the palette"
+        );
+        let d = pixels::decode_simple(&e.bytes).unwrap();
+        assert_eq!((d.width, d.height), (src.image.width, src.image.height));
+    }
+
+    #[test]
+    fn discord_webp_is_two_frames() {
+        let src = jpeg_with_exif("discord");
+        let mut s = settings(Format::Webp, Keep::AllButLocation);
+        s.webp.discord = true;
+        let e = run(&src, &s);
+        assert!(contains(&e.bytes, b"ANIM"));
+        assert_eq!(e.bytes.windows(4).filter(|w| w == b"ANMF").count(), 2);
+        assert!(contains(&e.bytes, b"EXIF") && !contains(&e.bytes, &latitude()));
+        let d = pixels::decode_simple(&e.bytes).unwrap();
+        assert_eq!((d.width, d.height), (src.image.width, src.image.height));
+    }
+
+    #[test]
+    fn expert_settings_encode() {
+        let src = jpeg_with_exif("expert");
+        let mut jxl = settings(Format::Jxl, Keep::All);
+        jxl.jxl.recompress_jpeg = false;
+        jxl.jxl.lossless = true;
+        jxl.jxl.predictor = 5;
+        jxl.jxl.tree_learning = 75;
+        jxl.jxl.palette_colors = 0;
+        jxl.jxl.center_first = 1;
+        jxl.jxl.group_size = 2;
+        run(&src, &jxl);
+        let mut lossy = settings(Format::Jxl, Keep::All);
+        lossy.jxl.recompress_jpeg = false;
+        lossy.jxl.resampling = 2;
+        lossy.jxl.color_transform = 0;
+        lossy.jxl.buffering = 1;
+        run(&src, &lossy);
+        let mut moz = settings(Format::Jpeg, Keep::All);
+        moz.jpeg.optimize_scans = 1;
+        moz.jpeg.dc_scan_mode = 2;
+        moz.jpeg.lambda1 = Some(14.0);
+        moz.jpeg.lambda2 = Some(16.0);
+        moz.jpeg.restart_rows = 4;
+        moz.jpeg.progressive = true;
+        run(&src, &moz);
+        let mut png = settings(Format::Png, Keep::All);
+        png.png.filters = codec::png::Filters::Brute;
+        png.png.optimize_alpha = true;
+        png.png.reduce_palette = true;
+        png.png.palette.colors = 16;
+        png.png.palette.posterize = 2;
+        run(&src, &png);
+        let mut webp = settings(Format::Webp, Keep::All);
+        webp.webp.partition_limit = 50;
+        run(&src, &webp);
+        let mut avif = settings(Format::Avif, Keep::All);
+        avif.avif.limited_range = true;
+        run(&src, &avif);
     }
 }
