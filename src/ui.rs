@@ -408,6 +408,8 @@ pub struct App {
     first_frame: bool,
     /// Graphics card and API in use.
     gpu: String,
+    /// The graphics API this start uses, as saved ("gl", "dx12" or "vulkan").
+    graphics: String,
     /// The graphics API test, while it runs.
     gpu_test: Option<mpsc::Receiver<Vec<Measured>>>,
     /// Time to build a frame on the CPU, smoothed, in ms.
@@ -418,6 +420,8 @@ pub struct App {
     copy_held: bool,
     /// Frames drawn so far.
     frames: u32,
+    /// The window, while its open animation is turned off (see splash::animations).
+    hwnd: Option<isize>,
     /// Save a screenshot here for the splash, then quit (SCHRINK_CAPTURE_SPLASH).
     capture: Option<PathBuf>,
 }
@@ -444,7 +448,14 @@ impl App {
             left: left.config(),
             right: right.config(),
         };
+        let graphics = stored.get_str("graphics").unwrap_or("gl").to_owned();
+        // The window is still hidden here; it appears after its first frame.
+        let hwnd = crate::splash::hwnd_of(cc);
+        if let Some(h) = hwnd {
+            crate::splash::animations(h, false);
+        }
         let mut app = Self {
+            graphics,
             viewer: Viewer::new(rs),
             right,
             left,
@@ -472,6 +483,7 @@ impl App {
             paste_held: false,
             copy_held: false,
             frames: 0,
+            hwnd,
             capture,
         };
         // A file dropped onto the exe arrives as an argument.
@@ -886,10 +898,6 @@ impl App {
             return;
         };
         self.gpu_test = None;
-        let best = gpu_test::best(&results);
-        if let Some(b) = best {
-            self.stored.set("backend", b.to_str());
-        }
         let lines: Vec<String> = results
             .iter()
             .map(|m| {
@@ -898,14 +906,9 @@ impl App {
                     eframe::egui_wgpu::wgpu::Backend::Dx12 => "DX12",
                     _ => "OpenGL",
                 };
-                let chosen = if Some(m.backend) == best {
-                    ", used"
-                } else {
-                    ""
-                };
                 match (m.frame, m.start) {
                     (Some(f), Some(s)) => format!(
-                        "{name}: {:.2} ms per frame, starts in {:.2} s{chosen}",
+                        "{name}: works, {:.2} ms per frame, GPU setup {:.2} s",
                         f.as_secs_f64() * 1000.0,
                         s.as_secs_f64()
                     ),
@@ -927,6 +930,12 @@ impl App {
         let frame_ms = self.frame_ms;
         let gpu_results = self.stored.get_str("gpu_results").map(str::to_owned);
         let testing = self.gpu_test.is_some();
+        let running = self.graphics.clone();
+        let mut graphics = self
+            .stored
+            .get_str("graphics")
+            .unwrap_or(&running)
+            .to_owned();
         let mut test_again = false;
         egui::Window::new("Settings")
             .open(&mut open)
@@ -984,7 +993,21 @@ impl App {
                     secs(startup.first_frame)
                 ));
                 ui.label(format!("GPU: {gpu}"));
+                ui.horizontal(|ui| {
+                    ui.label("Graphics API").on_hover_text(
+                        "How Schrink talks to the graphics card. OpenGL starts fastest and \
+                         uses the least memory. If Schrink does not start or shows errors, \
+                         try another one. It can also be changed in settings.txt.",
+                    );
+                    for (key, name) in config::GRAPHICS {
+                        ui.selectable_value(&mut graphics, key.to_owned(), name);
+                    }
+                });
+                if graphics != running {
+                    ui.weak("Used from the next start.");
+                }
                 ui.weak(format!("Building a frame: {frame_ms:.1} ms"));
+                let tested = gpu_results.is_some();
                 match gpu_results {
                     _ if testing => {
                         ui.horizontal(|ui| {
@@ -999,9 +1022,15 @@ impl App {
                     }
                     None => {}
                 }
-                if !testing && ui.button("Test graphics APIs again").on_hover_text(
-                    "Runs Vulkan, DX12 and OpenGL on test work like the viewer's and uses \
-                     the fastest from the next start.",
+                let label = if tested {
+                    "Test graphics APIs again"
+                } else {
+                    "Test graphics APIs"
+                };
+                if !testing && ui.button(label).on_hover_text(
+                    "Checks which graphics APIs work on this PC and how fast each draws work \
+                     like the viewer's. Each runs in a separate copy of Schrink, so a broken \
+                     driver cannot crash this one. Changes nothing by itself.",
                 ).clicked()
                 {
                     test_again = true;
@@ -1022,6 +1051,9 @@ impl App {
                 reset_all = reset.clicked();
             });
         self.prefs_open = open;
+        if graphics != self.stored.get_str("graphics").unwrap_or(&running) {
+            self.stored.set("graphics", graphics);
+        }
         if test_again {
             self.test_gpu(ctx);
         }
@@ -1256,17 +1288,14 @@ impl eframe::App for App {
         if self.first_frame {
             self.first_frame = false;
             self.startup.first_frame = self.created.elapsed();
-            // This start worked; see choose_backend in main.rs.
-            self.stored.remove("starting");
+            // The graphics API works; errors from now on are not about it.
+            crate::crash::started();
             // The codec libraries load on first use. Loading them now, while you pick
             // an image, keeps that wait out of the first encode.
             std::thread::spawn(|| {
                 jxl::warm_up();
                 avif::warm_up();
             });
-            if self.stored.get_str("gpu_results").is_none() {
-                self.test_gpu(&ctx);
-            }
         }
         self.gpu_test_done();
         self.left.sync(src);
@@ -1275,15 +1304,28 @@ impl eframe::App for App {
         self.commit(&ctx, true);
         self.debounce(&ctx);
         self.frames += 1;
-        // The window shows after its first frame; the splash goes once that is on screen.
-        if self.frames == 2 {
+        // The window shows after its first frame, behind the splash. The first frames can
+        // still be incomplete (text missing, or OpenGL's white window), so the splash stays
+        // a few more; frames are requested until then.
+        if self.frames < SPLASH_FRAMES {
+            ctx.request_repaint();
+        } else if self.frames == SPLASH_FRAMES {
             crate::splash::close();
+        }
+        // Shown by now: minimising and maximising animate as usual again.
+        if self.frames == SPLASH_FRAMES + 1
+            && let Some(h) = self.hwnd.take()
+        {
+            crate::splash::animations(h, true);
         }
         self.capture_splash(&ctx);
         let ms = frame_started.elapsed().as_secs_f32() * 1000.0;
         self.frame_ms += (ms - self.frame_ms) * 0.1;
     }
 }
+
+/// Frames drawn before the splash closes.
+const SPLASH_FRAMES: u32 = 5;
 
 /// Contents that are too wide get clipped. If they grew the panel instead,
 /// egui would slide the image area over it.

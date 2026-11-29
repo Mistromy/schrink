@@ -5,6 +5,14 @@ use std::{collections::BTreeMap, path::PathBuf, str::FromStr, time::Duration};
 #[derive(Default)]
 pub struct Stored(BTreeMap<String, String>);
 
+/// The graphics APIs: the value in settings.txt ("graphics=") and the name shown.
+pub const GRAPHICS: [(&str, &str); 3] = [("gl", "OpenGL"), ("dx12", "DX12"), ("vulkan", "Vulkan")];
+
+/// Where the settings are kept, for messages that point to it.
+pub fn settings_path() -> Option<PathBuf> {
+    path()
+}
+
 fn path() -> Option<PathBuf> {
     let appdata = PathBuf::from(std::env::var_os("APPDATA")?);
     let dir = appdata.join("schrink");
@@ -57,7 +65,11 @@ impl Stored {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let text: String = self.0.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+        // Lines without "=" are skipped when loading, so this note survives as a comment.
+        let mut text = String::from(
+            "# Schrink settings. graphics: gl (OpenGL, the default), dx12 or vulkan\n",
+        );
+        text.extend(self.0.iter().map(|(k, v)| format!("{k}={v}\n")));
         let _ = std::fs::write(p, text);
     }
 

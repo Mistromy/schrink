@@ -110,6 +110,7 @@ unsafe extern "system" {
     fn DispatchMessageW(msg: *const Msg) -> isize;
     fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
     fn PostQuitMessage(code: i32);
+    fn SetTimer(hwnd: Hwnd, id: usize, ms: u32, func: *const c_void) -> usize;
     fn DestroyWindow(hwnd: Hwnd) -> i32;
     fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
     fn UpdateWindow(hwnd: Hwnd) -> i32;
@@ -148,9 +149,14 @@ const WM_DESTROY: u32 = 0x0002;
 const WM_CLOSE: u32 = 0x0010;
 const WM_PAINT: u32 = 0x000F;
 const WM_ERASEBKGND: u32 = 0x0014;
+const WM_TIMER: u32 = 0x0113;
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+const WS_EX_TOPMOST: u32 = 0x0000_0008;
+const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+/// The splash closes itself after this long, in case the window never draws.
+const GIVE_UP_MS: u32 = 15_000;
 const SW_SHOWNOACTIVATE: i32 = 4;
 const SPI_GETWORKAREA: u32 = 0x0030;
 const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
@@ -238,7 +244,9 @@ fn run(client: Rect) {
         }
         let title = wide("Schrink");
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
+            // On top, so the window appearing behind it stays hidden until it has drawn
+            // itself properly (OpenGL shows a white window for a moment first).
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             class_name.as_ptr(),
             title.as_ptr(),
             WS_POPUP,
@@ -262,6 +270,7 @@ fn run(client: Rect) {
         }
         // Without taking focus, so the real window gets it when it appears.
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetTimer(hwnd, 1, GIVE_UP_MS, ptr::null());
         UpdateWindow(hwnd);
         let mut msg: Msg = std::mem::zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
@@ -316,7 +325,7 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, msg: u32, wparam: usize, lpara
                 0
             }
             WM_ERASEBKGND => 1,
-            WM_CLOSE => {
+            WM_CLOSE | WM_TIMER => {
                 DestroyWindow(hwnd);
                 0
             }
@@ -327,5 +336,36 @@ unsafe extern "system" fn window_proc(hwnd: Hwnd, msg: u32, wparam: usize, lpara
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
+    }
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(hwnd: Hwnd, attribute: u32, value: *const c_void, size: u32) -> i32;
+}
+
+/// Turns Windows' open, close, minimise and maximise animations off or on for a window.
+/// Off while the window first appears, so it shows at once on top of the splash instead of
+/// fading and growing in over it.
+pub fn animations(hwnd: isize, on: bool) {
+    const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+    let disabled: i32 = (!on).into();
+    // SAFETY: a 4-byte BOOL for this attribute; an invalid handle only returns an error.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const disabled).cast(),
+            size_of::<i32>() as u32,
+        );
+    }
+}
+
+/// The window handle behind eframe's window.
+pub fn hwnd_of(window: &impl eframe::egui_wgpu::wgpu::rwh::HasWindowHandle) -> Option<isize> {
+    use eframe::egui_wgpu::wgpu::rwh::RawWindowHandle;
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
     }
 }

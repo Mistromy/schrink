@@ -159,13 +159,41 @@ fn module_of(address: *const c_void) -> String {
     format!("{file} + 0x{offset:X}")
 }
 
+/// The graphics API in use, while starting: errors before the first frame are most likely
+/// the graphics driver, so their message says how to switch.
+static GRAPHICS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_graphics(name: &str) {
+    *GRAPHICS.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.to_owned());
+}
+
+/// The first frame was drawn: the graphics API works.
+pub fn started() {
+    GRAPHICS.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
+
+/// How to switch to another graphics API, while still starting.
+fn graphics_hint() -> Option<String> {
+    let current = GRAPHICS.lock().ok()?.clone()?;
+    let others: Vec<String> = crate::config::GRAPHICS
+        .iter()
+        .filter(|g| g.0 != current)
+        .map(|g| format!("graphics={} ({})", g.0, g.1))
+        .collect();
+    let file = crate::config::settings_path()
+        .map_or("settings.txt in %APPDATA%\\schrink".to_owned(), |p| p.display().to_string());
+    Some(format!(
+        "This is often the graphics driver. Schrink can use another graphics API: open\n{file}\n\
+         in a text editor, change the line graphics={current} to {}, save it and start \
+         Schrink again.",
+        others.join(" or ")
+    ))
+}
+
 /// The window or GPU could not start.
 pub fn startup_failed(error: &dyn std::fmt::Display) {
     report(
-        &format!(
-            "Schrink could not start:\n\n{error}\n\nIt will try another graphics API next time: \
-             start Schrink again. If it fails again, please send the crash log."
-        ),
+        &format!("Schrink could not start:\n\n{error}"),
         &format!("Startup failed: {error}"),
     );
 }
@@ -179,6 +207,9 @@ fn report(text: &str, details: &str) {
     // The message box must not sit behind the splash.
     crate::splash::close();
     let mut text = text.to_owned();
+    if let Some(hint) = graphics_hint() {
+        let _ = write!(text, "\n\n{hint}");
+    }
     if let Some(path) = log_path() {
         let _ = write!(text, "\n\nDetails were saved to:\n{}", path.display());
     }

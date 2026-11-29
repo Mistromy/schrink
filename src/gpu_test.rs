@@ -1,5 +1,5 @@
-//! Which graphics API (Vulkan, DX12, OpenGL) runs the viewer fastest on this computer.
-//! Each is started and given work like the viewer's; the fastest is used from the next start.
+//! Which graphics APIs (Vulkan, DX12, OpenGL) work on this computer, and how fast each draws
+//! work like the viewer's. Run only when asked, from ⚙ Settings; it changes nothing by itself.
 use eframe::egui_wgpu::wgpu;
 use std::time::{Duration, Instant};
 
@@ -117,21 +117,6 @@ pub fn child(name: &str) {
         Err(e) => format!("fail\t{}", e.replace(['\t', '\n'], " ")),
     };
     println!("{line}");
-}
-
-/// The fastest working API. Frame time decides; when several are within 15%, Vulkan or
-/// DX12 before OpenGL (the least dependable on Windows), then the one that starts sooner.
-pub fn best(results: &[Measured]) -> Option<wgpu::Backend> {
-    let working: Vec<_> = results.iter().filter(|m| m.frame.is_some()).collect();
-    let fastest = working.iter().filter_map(|m| m.frame).min()?;
-    working
-        .iter()
-        .filter(|m| {
-            m.frame
-                .is_some_and(|f| f.as_secs_f64() <= fastest.as_secs_f64() * 1.15)
-        })
-        .min_by_key(|m| (m.backend == wgpu::Backend::Gl, m.start))
-        .map(|m| m.backend)
 }
 
 const SHADER: &str = "

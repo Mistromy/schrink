@@ -94,30 +94,24 @@ fn main() -> eframe::Result {
     result
 }
 
-/// The graphics API to start with: the fastest one the background test found to work, or
-/// DX12, which is the most dependable on Windows. If the last start never drew its first
-/// frame (a crash in the graphics driver, for example), the other of DX12 and OpenGL.
+/// The graphics API saved as "graphics" in settings.txt: OpenGL unless changed there or in
+/// ⚙ Settings. Nothing switches it automatically; a start that fails says how to change it.
 fn choose_backend(stored: &mut config::Stored) -> wgpu::Backends {
-    let saved = stored
-        .get_str("backend")
-        .map(wgpu::Backends::from_comma_list);
-    // DX12, with OpenGL as a fallback in the same start for PCs without DX12 (older GPUs).
-    let default = wgpu::Backends::DX12 | wgpu::Backends::GL;
-    let mut backend = saved.filter(|b| !b.is_empty()).unwrap_or(default);
-    if stored.get::<bool>("starting").unwrap_or(false) {
-        let (next, name) = if backend.contains(wgpu::Backends::DX12) {
-            (wgpu::Backends::GL, "gl")
-        } else {
-            (default, "dx12,gl")
-        };
-        backend = next;
-        stored.set("backend", name);
-        // Tests the APIs again in the background once this start works, so a start that
-        // was only interrupted (closed before it drew) does not keep the fallback for good.
+    let name = stored
+        .get_str("graphics")
+        .filter(|n| config::GRAPHICS.iter().any(|g| g.0 == *n))
+        .unwrap_or("gl")
+        .to_owned();
+    // Written out, so the line is there to edit if this API does not work.
+    stored.set("graphics", &name);
+    // From versions that picked the API themselves; their test results said which was "used".
+    if stored.get_str("backend").is_some() {
         stored.remove("gpu_results");
     }
-    // Cleared once the first frame is drawn.
-    stored.set("starting", true);
-    backend
+    for old in ["backend", "starting"] {
+        stored.remove(old);
+    }
+    crash::set_graphics(&name);
+    wgpu::Backends::from_comma_list(&name)
 }
 
