@@ -6,12 +6,28 @@
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
 pub enum Keep {
     /// Everything: camera, date, location, edits.
+    #[default]
     All,
     /// Everything except GPS position.
-    #[default]
     AllButLocation,
     /// Only the colour profile; EXIF and XMP are dropped.
     ColourOnly,
+}
+
+impl Keep {
+    pub const ALL: [(Keep, &str, &str); 3] = [
+        (Keep::All, "all", "All"),
+        (Keep::AllButLocation, "no_location", "All except location"),
+        (Keep::ColourOnly, "colour", "Colour profile only"),
+    ];
+
+    pub fn key(self) -> &'static str {
+        Self::ALL.iter().find(|k| k.0 == self).map_or("all", |k| k.1)
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.iter().find(|k| k.1 == key).map(|k| k.0)
+    }
 }
 
 /// The source's metadata. `exif` is the TIFF-structured block (starting "II" or "MM"),

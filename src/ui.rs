@@ -2,7 +2,7 @@
 //! Lines never appear or vanish on their own: only your own clicks change the layout.
 use crate::gpu_test::{self, Measured};
 use crate::{
-    codec::{self, Target, avif, jxl},
+    codec::{self, Target, avif, jxl, meta},
     config::{self, Startup, Stored},
     controls::{Last, format_ui, gated, resize_ui},
     help,
@@ -99,6 +99,10 @@ struct Prefs {
     help: help::Config,
     /// Compute the SSIMULACRA2 score after each encode.
     measure: bool,
+    /// What metadata both sides copy from the original.
+    metadata: meta::Keep,
+    /// Ctrl+C copies the right side's file.
+    copy_shortcut: bool,
 }
 
 impl Prefs {
@@ -112,6 +116,11 @@ impl Prefs {
                 panel_width: PANEL_WIDTH,
             },
             measure: stored.get("score").unwrap_or(true),
+            metadata: stored
+                .get_str("metadata")
+                .and_then(meta::Keep::from_key)
+                .unwrap_or_default(),
+            copy_shortcut: stored.get("copy_shortcut").unwrap_or(true),
         }
     }
 
@@ -120,6 +129,8 @@ impl Prefs {
         stored.set("help", self.help.enabled);
         stored.set("help_delay", self.help.delay);
         stored.set("score", self.measure);
+        stored.set("metadata", self.metadata.key());
+        stored.set("copy_shortcut", self.copy_shortcut);
     }
 }
 
@@ -403,6 +414,8 @@ pub struct App {
     frame_ms: f32,
     /// Ctrl+V was held last frame, so holding it pastes once.
     paste_held: bool,
+    /// The same for Ctrl+C.
+    copy_held: bool,
 }
 
 impl App {
@@ -450,6 +463,7 @@ impl App {
             gpu_test: None,
             frame_ms: 0.0,
             paste_held: false,
+            copy_held: false,
         };
         // A file dropped onto the exe arrives as an argument.
         if let Some(path) = std::env::args_os().nth(1) {
@@ -761,7 +775,7 @@ impl App {
     /// egui turns Ctrl+V into a text or image event, and into nothing at all when the
     /// clipboard holds files copied in Explorer. So the keys are also read from Windows.
     fn paste_keys(&mut self, ctx: &egui::Context) {
-        let held = ctrl_v_held();
+        let held = keys_held(b'V');
         let pressed_now = held && !self.paste_held;
         self.paste_held = held;
         if ctx.egui_wants_keyboard_input() {
@@ -778,6 +792,20 @@ impl App {
         match pasted() {
             Ok(path) => self.open(path),
             Err(e) => self.open_error = Some(e),
+        }
+    }
+
+    /// Ctrl+C outside a text field copies the right side's file, if that is turned on.
+    fn copy_keys(&mut self, ctx: &egui::Context) {
+        let held = keys_held(b'C');
+        let pressed_now = held && !self.copy_held;
+        self.copy_held = held;
+        if !self.prefs.copy_shortcut || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let event = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+        if (event || pressed_now) && self.right.current() {
+            self.act(false, Action::Save(Destination::Clipboard));
         }
     }
 
@@ -858,6 +886,24 @@ impl App {
                 ui.separator();
                 ui.checkbox(&mut p.measure, "Compute a quality score (SSIMULACRA2)")
                     .on_hover_text("Shown next to the times, after the image. For a whole image over 16 MP, only when you ask.");
+                ui.horizontal(|ui| {
+                    let label = ui.label("Metadata to keep");
+                    help::attach(&label, help::METADATA);
+                    let current = meta::Keep::ALL
+                        .iter()
+                        .find(|k| k.0 == p.metadata)
+                        .map_or("", |k| k.2);
+                    egui::ComboBox::from_id_salt("metadata pref")
+                        .selected_text(current)
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for (k, _, name) in meta::Keep::ALL {
+                                ui.selectable_value(&mut p.metadata, k, name);
+                            }
+                        });
+                });
+                ui.checkbox(&mut p.copy_shortcut, "Ctrl+C copies the compressed file")
+                    .on_hover_text("Like the copy button next to Save: the file itself, so pasting                                     into Explorer, Discord or a chat gives the compressed file.");
                 ui.separator();
                 ui.weak("Right-click a setting to reset it. Ctrl+Z undoes, Ctrl+Y redoes.");
                 ui.horizontal(|ui| {
@@ -1102,6 +1148,10 @@ impl eframe::App for App {
         }
         self.undo_keys(&ctx);
         self.paste_keys(&ctx);
+        self.copy_keys(&ctx);
+        // A preference for both sides, not part of either side's settings.
+        self.left.settings.metadata = self.prefs.metadata;
+        self.right.settings.metadata = self.prefs.metadata;
 
         egui::Panel::right("settings")
             .resizable(false)
@@ -1218,6 +1268,8 @@ enum Destination {
     Beside,
     Downloads,
     Ask,
+    /// The file onto the clipboard, as if copied in Explorer.
+    Clipboard,
 }
 
 /// Three equal buttons. The first two never overwrite: the name gets "-compressed",
@@ -1238,27 +1290,72 @@ fn save_buttons(ui: &mut egui::Ui, side: &Side, available: bool, actions: &mut V
         ),
         ("Save as…", Destination::Ask, "Choose where"),
     ];
-    ui.columns(3, |columns| {
-        for (ui, (label, dest, hover)) in columns.iter_mut().zip(buttons) {
-            ui.spacing_mut().button_padding.x = 2.0;
-            let saved = side.saved.as_ref().filter(|(d, _)| *d == dest);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().button_padding.x = 2.0;
+        let gap = ui.spacing().item_spacing.x;
+        let height = ui.spacing().interact_size.y;
+        // Three equal buttons and a square one.
+        let width = ((ui.available_width() - height - 3.0 * gap) / 3.0).floor();
+        let saved_as = |dest| side.saved.as_ref().filter(|(d, _)| *d == dest);
+        let with_note = |hover: String| {
+            if preview {
+                hover + ". Encodes the whole image first, which can take a while."
+            } else {
+                hover
+            }
+        };
+        for (label, dest, hover) in buttons {
+            let saved = saved_as(dest);
             let label = if saved.is_some() { "Saved ✔" } else { label };
-            let mut hover = match saved {
+            let hover = match saved {
                 Some((_, name)) => format!("Saved as {name}"),
                 None => hover.to_owned(),
             };
-            if preview {
-                hover += ". Encodes the whole image first, which can take a while.";
-            }
-            let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
             let button = ui
-                .add_enabled_ui(ready, |ui| ui.add_sized(size, Button::new(label)))
+                .add_enabled_ui(ready, |ui| ui.add_sized(vec2(width, height), Button::new(label)))
                 .inner;
-            if button.on_hover_text(hover).clicked() {
+            if button.on_hover_text(with_note(hover)).clicked() {
                 actions.push(Action::Save(dest));
             }
         }
+        let copied = saved_as(Destination::Clipboard);
+        let hover = match copied {
+            Some((_, name)) => format!("Copied {name}"),
+            None => "Copy the compressed file, to paste into Explorer, Discord or a chat (Ctrl+C)"
+                .to_owned(),
+        };
+        let button = ui
+            .add_enabled_ui(ready, |ui| ui.add_sized(vec2(height, height), Button::new("")))
+            .inner;
+        copy_icon(ui, button.rect, copied.is_some(), ready);
+        if button.on_hover_text(with_note(hover)).clicked() {
+            actions.push(Action::Save(Destination::Clipboard));
+        }
     });
+}
+
+/// Two overlapping pages, or a tick once copied.
+fn copy_icon(ui: &egui::Ui, rect: egui::Rect, done: bool, enabled: bool) {
+    let visuals = ui.visuals();
+    let color = if enabled {
+        visuals.text_color()
+    } else {
+        visuals.weak_text_color()
+    };
+    let painter = ui.painter();
+    let stroke = egui::Stroke::new(1.2, color);
+    let c = rect.center();
+    if done {
+        let points = vec![c + vec2(-4.5, 0.0), c + vec2(-1.5, 3.5), c + vec2(4.5, -3.5)];
+        painter.add(egui::Shape::line(points, egui::Stroke::new(1.6, color)));
+        return;
+    }
+    let page = vec2(7.0, 8.5);
+    let back = egui::Rect::from_min_size(c + vec2(-5.0, -5.5), page);
+    let front = egui::Rect::from_min_size(c + vec2(-2.0, -2.5), page);
+    painter.rect_stroke(back, 1.5, stroke, egui::StrokeKind::Middle);
+    painter.rect_filled(front, 1.5, visuals.widgets.inactive.weak_bg_fill);
+    painter.rect_stroke(front, 1.5, stroke, egui::StrokeKind::Middle);
 }
 
 fn save(src: Option<&Source>, side: &mut Side, dest: Destination) {
@@ -1277,6 +1374,13 @@ fn save(src: Option<&Source>, side: &mut Side, dest: Destination) {
         Destination::Beside if pasted => Destination::Downloads,
         d => d,
     };
+    if target == Destination::Clipboard {
+        match copy_file(&src.path, ext, &res.bytes) {
+            Ok(name) => side.saved = Some((dest, name)),
+            Err(e) => side.error = Some(format!("could not copy: {e}")),
+        }
+        return;
+    }
     let path = match target {
         Destination::Beside => free_name(&src.path, src.path.parent(), ext),
         Destination::Downloads => match downloads() {
@@ -1286,6 +1390,7 @@ fn save(src: Option<&Source>, side: &mut Side, dest: Destination) {
                 return;
             }
         },
+        Destination::Clipboard => return,
         Destination::Ask => {
             let mut dialog = rfd::FileDialog::new().add_filter(res.format.name(), &[ext]);
             if let Some(name) = src.path.with_extension(ext).file_name() {
@@ -1319,15 +1424,34 @@ fn open_licenses() {
     }
 }
 
-/// Ctrl and V are both held, as Windows sees it.
-fn ctrl_v_held() -> bool {
+/// Writes the file to a temp folder and puts it on the clipboard as a file, like copying
+/// it in Explorer. Returns its name.
+fn copy_file(original: &std::path::Path, ext: &str, bytes: &[u8]) -> Result<String, String> {
+    let dir = std::env::temp_dir().join("schrink").join("copied");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stem = original
+        .file_stem()
+        .map_or("image".into(), |s| s.to_string_lossy().into_owned());
+    let name = format!("{stem}-compressed.{ext}");
+    let path = dir.join(&name);
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    clipboard
+        .set()
+        .file_list(&[&path])
+        .map_err(|e| e.to_string())?;
+    Ok(name)
+}
+
+/// Ctrl and `key` are both held, as Windows sees it.
+fn keys_held(key: u8) -> bool {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetKeyState(key: i32) -> i16;
     }
     const VK_CONTROL: i32 = 0x11;
     // SAFETY: reads key state only.
-    unsafe { GetKeyState(VK_CONTROL) < 0 && GetKeyState(b'V' as i32) < 0 }
+    unsafe { GetKeyState(VK_CONTROL) < 0 && GetKeyState(key as i32) < 0 }
 }
 
 /// Name of the file a pasted image is written to, in the temp folder.
@@ -1425,43 +1549,10 @@ fn stats(
                 text(ui, "Cancelled".into(), weak);
                 text(ui, "showing the previous result".into(), weak);
             } else if let Some(r) = result {
-                let search = if r.found_quality.is_some() {
-                    format!(" for {} encodes of the target search", r.tries)
-                } else {
-                    String::new()
-                };
-                let region = if r.region.is_some() {
-                    format!(
-                        "\nOnly the part on screen was encoded: {:.0}% of the image.",
-                        r.fraction * 100.0
-                    )
-                } else {
-                    String::new()
-                };
-                let verified = if r.verified {
-                    "\n\nThe JPEG was rebuilt from the JPEG XL file and matches the original \
-                     byte for byte."
-                } else {
-                    ""
-                };
-                let enc_hover = format!(
-                    "Encoding: {}{search}\n\
-                     In brackets, the whole job: {} (resizing, encoding, decoding and preparing \
-                     the display){region}{verified}",
-                    secs(r.time),
-                    secs(r.total),
-                );
-                let dec_hover = format!(
-                    "Decoding the result, as a viewer would: {}\n\
-                     Preparing it for display: {}\n\
-                     The whole job: {}",
-                    secs(r.decode_time),
-                    secs(r.preview_time),
-                    secs(r.total),
-                );
                 let enc = format!("enc {} ({})", secs(r.time), secs(r.total));
-                text(ui, enc, weak).on_hover_text(enc_hover);
-                text(ui, format!("dec {}", secs(r.decode_time)), weak).on_hover_text(dec_hover);
+                text(ui, enc, weak).on_hover_ui(|ui| time_breakdown(ui, r));
+                text(ui, format!("dec {}", secs(r.decode_time)), weak)
+                    .on_hover_ui(|ui| time_breakdown(ui, r));
             } else {
                 ui.label(" ");
                 ui.label(" ");
@@ -1506,6 +1597,69 @@ fn stats(
             }
         });
     });
+}
+
+/// Where the time of one result went, as a table of numbers.
+fn time_breakdown(ui: &mut egui::Ui, r: &Encoded) {
+    let secs = |d: Duration| format!("{:.2} s", d.as_secs_f32());
+    let weak = ui.visuals().weak_text_color();
+    egui::Grid::new("time breakdown")
+        .num_columns(3)
+        .spacing([14.0, 2.0])
+        .show(ui, |ui| {
+            let line = |ui: &mut egui::Ui, name: &str, value: String, note: String| {
+                ui.label(name);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.monospace(value);
+                });
+                ui.colored_label(weak, note);
+                ui.end_row();
+            };
+            if r.resize_time >= Duration::from_millis(1) {
+                line(ui, "Resize", secs(r.resize_time), String::new());
+            }
+            let encode: Duration = r.attempts.iter().map(|a| a.time).sum();
+            let tries = r.attempts.len();
+            let note = if tries > 1 {
+                format!("{tries} tries")
+            } else {
+                String::new()
+            };
+            line(ui, "Encode", secs(encode), note);
+            if tries > 1 {
+                let used = r.found_quality;
+                for a in &r.attempts {
+                    let q = a.quality.map_or("–".to_owned(), |q| format!("{q:.0}"));
+                    let mut result = size_text(a.size);
+                    if let Some(score) = a.score {
+                        result += &format!(", score {score:.1}");
+                    }
+                    if a.quality.is_some() && a.quality == used && a.size == r.bytes.len() {
+                        result += "  ← used";
+                    }
+                    line(ui, &format!("   quality {q}"), secs(a.time), result);
+                }
+            }
+            let checks = r.time.saturating_sub(r.resize_time + encode);
+            if checks >= Duration::from_millis(10) {
+                line(ui, "Scoring", secs(checks), "decoding and scoring each try".to_owned());
+            }
+            line(ui, "Decode", secs(r.decode_time), "as a viewer would".to_owned());
+            line(ui, "Display", secs(r.preview_time), String::new());
+            line(ui, "Total", secs(r.total), String::new());
+            if r.score.is_some() && r.score_time > Duration::ZERO {
+                line(ui, "Score", secs(r.score_time), "afterwards".to_owned());
+            }
+        });
+    if r.region.is_some() {
+        ui.colored_label(
+            weak,
+            format!("Only the part on screen: {:.0}% of the image.", r.fraction * 100.0),
+        );
+    }
+    if r.verified {
+        ui.colored_label(weak, "The JPEG rebuilt from this file matches the original exactly.");
+    }
 }
 
 /// For large images: what part was encoded, and a button to encode all of it.

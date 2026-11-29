@@ -203,10 +203,12 @@ pub fn open(path: &Path, limit: u32, cancel: &Cancel) -> Result<Source, String> 
         && (brand == Some(&b"avif"[..]) || brand == Some(&b"avis"[..]));
     let mut details = Vec::new();
     let (mut image, is_jpeg, kind) = if is_jxl {
-        let image = jxl::decode(&bytes, None, 0, cancel)?;
+        let image;
+        (image, meta) = jxl::decode_with_metadata(&bytes, cancel)?;
         (image, false, ".jxl".to_owned())
     } else if is_avif {
-        let mut image = avif::decode(&bytes, jxl::resolve_threads(0))?;
+        let mut image;
+        (image, meta) = avif::decode_with_metadata(&bytes, jxl::resolve_threads(0))?;
         image.drop_opaque_alpha();
         (image, false, ".avif".to_owned())
     } else {

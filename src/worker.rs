@@ -14,7 +14,12 @@ use std::{
 pub struct Encoded {
     pub bytes: Vec<u8>,
     pub preview: Preview,
+    /// From the start of the job until the encode (or target search) finished.
     pub time: Duration,
+    /// Resizing (and cutting out the part on screen) before encoding.
+    pub resize_time: Duration,
+    /// Every encode, in order: more than one for a target search.
+    pub attempts: Vec<Attempt>,
     /// Time to decode the result, as a viewer would.
     pub decode_time: Duration,
     /// Time to compute the score, and to prepare the result for display.
@@ -34,13 +39,23 @@ pub struct Encoded {
     pub region: Option<[f32; 4]>,
     /// Encoded pixels as a share of the whole image: 1 unless only a region was encoded.
     pub fraction: f64,
-    /// Quality chosen by a target search, and how many encodes it took.
+    /// Quality chosen by a target search.
     pub found_quality: Option<f32>,
-    pub tries: u32,
     /// The target could not be reached within the quality range.
     pub missed: bool,
     /// Set for JPEG recompression, once the JPEG was rebuilt and compared.
     pub verified: bool,
+}
+
+/// One encode of a job.
+#[derive(Clone)]
+pub struct Attempt {
+    /// The quality tried, for a target search.
+    pub quality: Option<f32>,
+    pub size: usize,
+    /// For a score target.
+    pub score: Option<f64>,
+    pub time: Duration,
 }
 
 pub enum Event {
@@ -248,6 +263,7 @@ fn encode(
         [x0, y0, x1 - x0, y1 - y0]
     });
     let cropped = crop.map(|[x, y, w, h]| whole.crop(x, y, w, h));
+    let resize_time = start.elapsed();
     let image = cropped.as_ref().or(resized.as_ref()).unwrap_or(&src.image);
     let fraction = (image.width as f64 * image.height as f64) / (width as f64 * height as f64);
     let region = crop.map(|[x, y, w, h]| {
@@ -268,12 +284,15 @@ fn encode(
     // The pixels are already turned upright (EXIF orientation), so the copy must say so.
     let meta = src.meta.prepared(s.metadata, true);
 
+    let attempts = std::cell::RefCell::new(Vec::new());
     let run = |q: Option<f32>, with_score: bool| -> Result<Try, String> {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
         let settings = q.map_or_else(|| s.clone(), |q| s.with_quality(q));
+        let started = Instant::now();
         let (bytes, verified) = codec::encode(image, jpeg, &meta, &settings, cancel)?;
+        let encode_time = started.elapsed();
         let (decoded, decode_time, score) = if with_score {
             let started = Instant::now();
             let d = codec::decode(&bytes, s.format, icc, s.threads, cancel)?;
@@ -284,6 +303,12 @@ fn encode(
         } else {
             (None, Duration::ZERO, None)
         };
+        attempts.borrow_mut().push(Attempt {
+            quality: q,
+            size: bytes.len(),
+            score: score.map(|s| s.0),
+            time: encode_time,
+        });
         Ok(Try {
             quality: q.unwrap_or(0.0),
             bytes,
@@ -296,7 +321,7 @@ fn encode(
     };
 
     let knob = s.quality_knob(jpeg);
-    let (best, tries, missed) = match (s.target, knob) {
+    let (best, _tries, missed) = match (s.target, knob) {
         (Target::Size(kb), Some(k)) => {
             // For a region, its share of the size.
             let goal = (kb.max(0.1) * 1000.0) as f64 * fraction;
@@ -336,6 +361,8 @@ fn encode(
         preview,
         bytes: best.bytes,
         time,
+        resize_time,
+        attempts: attempts.into_inner(),
         decode_time,
         score_time,
         preview_time,
@@ -349,7 +376,6 @@ fn encode(
         region,
         fraction,
         found_quality: searched.then_some(best.quality),
-        tries,
         missed,
     };
     Ok((encoded, pending))
@@ -728,6 +754,54 @@ mod feature_tests {
         assert!(contains(&e.bytes, b"EXIF") && !contains(&e.bytes, &latitude()));
         let d = pixels::decode_simple(&e.bytes).unwrap();
         assert_eq!((d.width, d.height), (src.image.width, src.image.height));
+    }
+
+    #[test]
+    fn metadata_read_from_avif_and_jxl_sources() {
+        let src = jpeg_with_exif("meta-sources");
+        for f in [Format::Avif, Format::Jxl] {
+            let mut s = settings(f, Keep::All);
+            s.jxl.recompress_jpeg = false;
+            let e = run(&src, &s);
+            let path = std::env::temp_dir()
+                .join("schrink-tests")
+                .join(format!("source.{}", f.ext()));
+            std::fs::write(&path, &e.bytes).unwrap();
+            let opened = pixels::open(&path, LIMIT, &Cancel::default()).unwrap();
+            let exif = opened.meta.exif.as_deref().expect("EXIF read back");
+            assert!(exif.starts_with(b"II*\0"), "{}: TIFF header", f.name());
+            assert!(contains(exif, &latitude()), "{}: location read", f.name());
+        }
+    }
+
+    #[test]
+    fn discord_webp_inverted() {
+        let src = jpeg_with_exif("discord-invert");
+        let mut s = settings(Format::Webp, Keep::All);
+        s.webp.discord = true;
+        s.webp.discord_invert = true;
+        let e = run(&src, &s);
+        let b = &e.bytes;
+        let anim = b.windows(4).position(|w| w == b"ANIM").unwrap();
+        assert_eq!(b[anim + 8 + 4], 1, "played once");
+        let first = b.windows(4).position(|w| w == b"ANMF").unwrap();
+        // Frame width - 1, after the 8-byte chunk header and x, y.
+        assert_eq!(&b[first + 14..first + 17], &[0, 0, 0], "tiny frame first");
+        let d = pixels::decode_simple(b).unwrap();
+        assert_eq!((d.width, d.height), (src.image.width, src.image.height));
+    }
+
+    #[test]
+    fn target_search_lists_every_try() {
+        let src = jpeg_with_exif("tries");
+        let mut s = settings(Format::Webp, Keep::All);
+        s.target = Target::Size(1.5);
+        let e = run(&src, &s);
+        assert!(e.attempts.len() > 1, "several tries");
+        assert!(e.attempts.iter().all(|a| a.quality.is_some()));
+        assert!(e.attempts.iter().any(|a| a.size == e.bytes.len()));
+        let plain = run(&src, &settings(Format::Webp, Keep::All));
+        assert_eq!(plain.attempts.len(), 1);
     }
 
     #[test]

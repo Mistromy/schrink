@@ -579,6 +579,66 @@ pub fn decode(
     threads: usize,
     cancel: &Cancel,
 ) -> Result<Image> {
+    decode_inner(jxl, target_icc, threads, cancel, None)
+}
+
+/// Decodes a source file, with its EXIF and XMP boxes.
+pub fn decode_with_metadata(
+    jxl: &[u8],
+    cancel: &Cancel,
+) -> Result<(Image, super::meta::Metadata)> {
+    let mut boxes = Boxes::default();
+    let img = decode_inner(jxl, None, 0, cancel, Some(&mut boxes))?;
+    Ok((img, super::meta::Metadata::new(boxes.exif, boxes.xmp)))
+}
+
+/// EXIF and XMP boxes, read while decoding.
+#[derive(Default)]
+struct Boxes {
+    exif: Option<Vec<u8>>,
+    xmp: Option<Vec<u8>>,
+    /// The box being read: whether it is EXIF (else XMP), and its buffer.
+    current: Option<(bool, Vec<u8>)>,
+}
+
+impl Boxes {
+    /// Hands the buffer to libjxl from `used` on, growing it first.
+    unsafe fn give(&mut self, dec: *mut c_void, used: usize) -> Result<()> {
+        if let Some((_, buf)) = &mut self.current {
+            if buf.len() < used + 65536 {
+                buf.resize((buf.len() * 2).max(used + 65536), 0);
+            }
+            let rest = buf.len() - used;
+            // SAFETY: `used` is within the buffer, which stays alive and unmoved until
+            // released in `finish` or here.
+            let r = unsafe { JxlDecoderSetBoxBuffer(dec, buf.as_mut_ptr().add(used), rest) };
+            dec_ok(r, "metadata buffer")?;
+        }
+        Ok(())
+    }
+
+    /// Takes the finished box back from libjxl.
+    unsafe fn finish(&mut self, dec: *mut c_void) {
+        if let Some((exif, mut buf)) = self.current.take() {
+            // SAFETY: a box buffer was set for `current`.
+            let unused = unsafe { JxlDecoderReleaseBoxBuffer(dec) };
+            buf.truncate(buf.len().saturating_sub(unused));
+            if exif {
+                self.exif = Some(buf);
+            } else {
+                self.xmp = Some(buf);
+            }
+        }
+    }
+}
+
+fn decode_inner(
+    jxl: &[u8],
+    target_icc: Option<&[u8]>,
+    threads: usize,
+    cancel: &Cancel,
+    mut boxes: Option<&mut Boxes>,
+) -> Result<Image> {
     let runner = Runner::new(resolve_threads(threads), cancel)?;
     let mut img = Image {
         width: 0,
@@ -589,8 +649,18 @@ pub fn decode(
         icc: None,
     };
     let mut keeps_profile = false;
-    let events = DEC_BASIC_INFO | DEC_COLOR_ENCODING | DEC_FULL_IMAGE;
+    let mut events = DEC_BASIC_INFO | DEC_COLOR_ENCODING | DEC_FULL_IMAGE;
+    if boxes.is_some() {
+        events |= DEC_BOX;
+    }
     let dec = Dec::new(&runner, events, jxl)?;
+    if boxes.is_some() {
+        // Brotli-compressed ("brob") boxes come out decompressed.
+        unsafe { dec_ok(JxlDecoderSetDecompressBoxes(dec.0, 1), "metadata")? };
+    }
+    // Metadata boxes can follow the image; for an animation, only the first frame is read.
+    let mut animated = false;
+    let mut have_image = false;
     loop {
         match unsafe { JxlDecoderProcessInput(dec.0) } {
             DEC_BASIC_INFO => unsafe {
@@ -602,6 +672,36 @@ pub fn decode(
                 img.channels = if info.alpha_bits > 0 { 4 } else { 3 };
                 img.bits = if info.bits_per_sample > 8 { 16 } else { 8 };
                 keeps_profile = info.uses_original_profile != 0;
+                animated = info.have_animation != 0;
+            },
+            DEC_BOX => unsafe {
+                if let Some(b) = boxes.as_deref_mut() {
+                    b.finish(dec.0);
+                    let mut kind = [0u8; 4];
+                    if JxlDecoderGetBoxType(dec.0, &mut kind, 1) == DEC_SUCCESS {
+                        let wanted = match &kind {
+                            b"Exif" => Some(true),
+                            b"xml " => Some(false),
+                            _ => None,
+                        };
+                        if let Some(exif) = wanted {
+                            b.current = Some((exif, Vec::new()));
+                            b.give(dec.0, 0)?;
+                        }
+                    }
+                }
+            },
+            DEC_BOX_NEED_MORE_OUTPUT => unsafe {
+                if let Some(b) = boxes.as_deref_mut() {
+                    let unused = JxlDecoderReleaseBoxBuffer(dec.0);
+                    let used = b.current.as_ref().map_or(0, |c| c.1.len() - unused);
+                    b.give(dec.0, used)?;
+                }
+            },
+            DEC_BOX_COMPLETE => unsafe {
+                if let Some(b) = boxes.as_deref_mut() {
+                    b.finish(dec.0);
+                }
             },
             DEC_COLOR_ENCODING => unsafe {
                 if let Some(icc) = target_icc.filter(|_| !keeps_profile) {
@@ -631,7 +731,16 @@ pub fn decode(
                 dec_ok(r, "image buffer")?;
             },
             // The first frame is enough; animations are not supported.
-            DEC_FULL_IMAGE | DEC_SUCCESS => break,
+            DEC_FULL_IMAGE if boxes.is_none() || animated => break,
+            DEC_FULL_IMAGE => have_image = true,
+            DEC_SUCCESS => {
+                if let Some(b) = boxes.as_deref_mut() {
+                    unsafe { b.finish(dec.0) };
+                }
+                break;
+            }
+            // A broken box after the image still leaves a usable image.
+            _ if have_image => break,
             s => return Err(format!("JXL decoding failed (status {s})")),
         }
     }

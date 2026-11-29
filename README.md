@@ -10,6 +10,9 @@ Simple, fast rust program to compress photos into common formats with a preview
 - preview for large images
 - compress to specific size / quality
 - image resize
+- paste image from screenshot
+- make image savable in discord gif picker (webp only)
+- color palette control for png & gif compression
 
 Supported output formats:
 - avif
@@ -17,6 +20,7 @@ Supported output formats:
 - jpeg xl
 - jpeg
 - png
+- gif
 
 # Download:
 

@@ -236,6 +236,10 @@ unsafe extern "C" {
         bits: *mut c_int,
         icc: *mut *mut u8,
         icc_len: *mut usize,
+        exif: *mut *mut u8,
+        exif_len: *mut usize,
+        xmp: *mut *mut u8,
+        xmp_len: *mut usize,
         message: *mut c_char,
         message_len: c_int,
     ) -> c_int;
@@ -301,6 +305,18 @@ pub fn encode(
 }
 
 pub fn decode(data: &[u8], threads: usize) -> Result<Image, String> {
+    decode_with_metadata(data, threads).map(|(img, _)| img)
+}
+
+/// Decodes a source file, with its EXIF and XMP.
+pub fn decode_with_metadata(
+    data: &[u8],
+    threads: usize,
+) -> Result<(Image, super::meta::Metadata), String> {
+    let mut exif = std::ptr::null_mut();
+    let mut exif_len = 0usize;
+    let mut xmp = std::ptr::null_mut();
+    let mut xmp_len = 0usize;
     let mut pixels = std::ptr::null_mut();
     let (mut width, mut height, mut bits) = (0, 0, 8);
     let mut icc = std::ptr::null_mut();
@@ -317,6 +333,10 @@ pub fn decode(data: &[u8], threads: usize) -> Result<Image, String> {
             &mut bits,
             &mut icc,
             &mut icc_len,
+            &mut exif,
+            &mut exif_len,
+            &mut xmp,
+            &mut xmp_len,
             message.as_mut_ptr(),
             message.len() as c_int,
         )
@@ -332,12 +352,24 @@ pub fn decode(data: &[u8], threads: usize) -> Result<Image, String> {
         unsafe { shim_avif_free(icc) };
         v
     });
-    Ok(Image {
-        width: width as u32,
-        height: height as u32,
-        channels: 4,
-        bits: bits as u8,
-        data,
-        icc,
-    })
+    // SAFETY: each is null or a malloc'd buffer of that length from the shim.
+    let take = |p: *mut u8, len: usize| {
+        (!p.is_null()).then(|| {
+            let v = unsafe { std::slice::from_raw_parts(p, len) }.to_vec();
+            unsafe { shim_avif_free(p) };
+            v
+        })
+    };
+    let meta = super::meta::Metadata::new(take(exif, exif_len), take(xmp, xmp_len));
+    Ok((
+        Image {
+            width: width as u32,
+            height: height as u32,
+            channels: 4,
+            bits: bits as u8,
+            data,
+            icc,
+        },
+        meta,
+    ))
 }

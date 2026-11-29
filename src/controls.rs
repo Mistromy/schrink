@@ -2,7 +2,7 @@
 //! The main settings stay short, like Squoosh; everything else sits one click away in Advanced.
 //! Right-clicking a setting puts it back to its default.
 use crate::{
-    codec::{self, Format, Target, avif, gif, jpeg, jxl, meta, png, quant, webp},
+    codec::{self, Format, Target, avif, gif, jpeg, jxl, png, quant, webp},
     help,
     pixels::{Filter, Resize, Source, scale},
 };
@@ -434,6 +434,7 @@ pub fn format_ui(
     } else {
         s.format.name().to_owned()
     };
+    let row = ui.horizontal(|ui| {
     let combo = ComboBox::from_id_salt("format")
         .selected_text(current)
         .show_ui(ui, |ui| {
@@ -455,7 +456,20 @@ pub fn format_ui(
             }
         });
     help::attach(&combo.response, help::FORMAT);
-    if Row::of(ui, combo.response.rect).0 {
+    let reset = Row::of(ui, combo.response.rect).0;
+    // Rarely needed, so it sits small next to the picker instead of among the settings.
+    if s.format == Format::Webp {
+        let d = webp::Settings::default();
+        checkbox(ui, &mut s.webp.discord, "Discord", help::WEBP_DISCORD)
+            .reset(&mut s.webp.discord, d.discord);
+        if s.webp.discord {
+            checkbox(ui, &mut s.webp.discord_invert, "Invert", help::WEBP_DISCORD_INVERT)
+                .reset(&mut s.webp.discord_invert, d.discord_invert);
+        }
+    }
+    reset
+    });
+    if row.inner {
         s.keep_format = false;
         s.format = Format::Webp;
     }
@@ -468,21 +482,6 @@ pub fn format_ui(
         Format::Png => png_ui(ui, &mut s.png, show),
         Format::Gif => gif_ui(ui, &mut s.gif, show),
     }
-    let kinds = [
-        (meta::Keep::AllButLocation, "All except location"),
-        (meta::Keep::All, "All"),
-        (meta::Keep::ColourOnly, "Colour profile only"),
-    ];
-    gated(
-        ui,
-        show,
-        s.format != Format::Gif,
-        "a format other than GIF",
-        |ui| {
-            choice(ui, &mut s.metadata, &kinds, "metadata", help::METADATA)
-                .reset(&mut s.metadata, meta::Keep::default());
-        },
-    );
 }
 
 /// Palette settings, shared by PNG palette reduction and GIF.
@@ -1049,13 +1048,6 @@ fn webp_ui(ui: &mut egui::Ui, s: &mut webp::Settings, target: &mut Target, last:
     }
     main_slider(ui, &mut s.method, 0..=6, "effort", help::WEBP_METHOD)
         .reset(&mut s.method, d.method);
-    checkbox(
-        ui,
-        &mut s.discord,
-        "Animated for Discord",
-        help::WEBP_DISCORD,
-    )
-    .reset(&mut s.discord, d.discord);
 
     ui.collapsing("Advanced", |ui| {
         checkbox(

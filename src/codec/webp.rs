@@ -42,6 +42,9 @@ pub struct Settings {
     pub partition_limit: u8,
     /// Two frames that look like one still image, so Discord lets it be saved as a GIF.
     pub discord: bool,
+    /// Discord frames the other way round: a nearly empty frame first, then the image,
+    /// played once, for viewers that stop on the last frame.
+    pub discord_invert: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -84,6 +87,7 @@ impl Default for Settings {
             low_memory: false,
             partition_limit: 0,
             discord: false,
+            discord_invert: false,
         }
     }
 }
@@ -156,7 +160,7 @@ pub fn encode(img: &Image, s: &Settings, meta: &super::meta::Metadata) -> Result
     };
 
     if s.discord {
-        return animated(&bitstream, &rgba, img, meta);
+        return animated(&bitstream, &rgba, img, meta, s.discord_invert);
     }
     let chunks: Vec<(&std::ffi::CStr, &[u8])> = [
         (c"ICCP", img.icc.as_deref()),
@@ -209,11 +213,14 @@ fn with_chunks(bitstream: &[u8], chunks: &[(&std::ffi::CStr, &[u8])]) -> Result<
 /// An animated WebP of two frames that looks like the still image: frame 1 is the image,
 /// frame 2 redraws one corner pixel with its own colour (a few dozen bytes). Apps that
 /// only keep animations, like Discord's GIF picker, then accept it.
+/// `invert`: the corner pixel first, shown briefly on an empty canvas, then the image,
+/// played once so it stays on the image.
 fn animated(
     still: &[u8],
     rgba: &[u8],
     img: &Image,
     meta: &super::meta::Metadata,
+    invert: bool,
 ) -> Result<Vec<u8>, String> {
     // The image's own chunks (ALPH, VP8 or VP8L), without the outer container.
     let frame1 = image_chunks(still)?;
@@ -259,21 +266,28 @@ fn animated(
     if let Some(icc) = &img.icc {
         chunk(&mut body, b"ICCP", icc);
     }
-    // Transparent background, loop forever.
-    chunk(&mut body, b"ANIM", &[0, 0, 0, 0, 0, 0]);
-    let frame = |w: u32, h: u32, data: &[u8], blend_off: bool| {
+    // Transparent background; loop forever, or play once when inverted.
+    let loops = if invert { 1u8 } else { 0 };
+    chunk(&mut body, b"ANIM", &[0, 0, 0, 0, loops, 0]);
+    let frame = |w: u32, h: u32, data: &[u8], ms: u32| {
         let mut f = Vec::new();
         f.extend(u24(0)); // x / 2
         f.extend(u24(0)); // y / 2
         f.extend(u24(w - 1));
         f.extend(u24(h - 1));
-        f.extend(u24(10_000)); // shown for 10 s
-        f.push(if blend_off { 0x02 } else { 0x00 }); // keep the canvas, no disposal
+        f.extend(u24(ms));
+        f.push(0x02); // no blending, keep the canvas
         f.extend_from_slice(data);
         f
     };
-    chunk(&mut body, b"ANMF", &frame(width, height, &frame1, true));
-    chunk(&mut body, b"ANMF", &frame(1, 1, &frame2, true));
+    if invert {
+        // Many viewers raise shorter frames to 100 ms.
+        chunk(&mut body, b"ANMF", &frame(1, 1, &frame2, 20));
+        chunk(&mut body, b"ANMF", &frame(width, height, &frame1, 10_000));
+    } else {
+        chunk(&mut body, b"ANMF", &frame(width, height, &frame1, 10_000));
+        chunk(&mut body, b"ANMF", &frame(1, 1, &frame2, 10_000));
+    }
     if let Some(exif) = &meta.exif {
         chunk(&mut body, b"EXIF", exif);
     }

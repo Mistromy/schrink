@@ -666,18 +666,13 @@ The targets only move the quality setting; everything else stays as you set it. 
 
 A target encodes several times, adjusting the quality from the previous results, and usually settles in 3 to 6 encodes, so it takes that many times longer than one encode. Cancel works as usual.";
 
-pub const METADATA: &str = "\
-What to copy from the original besides the pixels.
+pub const METADATA: &str = "What both sides copy from the original besides the pixels.
 
-All except location: camera, lens, date, exposure, copyright, edit history and the like; GPS \
-position is removed. The default, so photos can be shared without revealing where they were \
-taken.
-All: everything, including GPS position.
-Colour profile only: no EXIF or XMP at all, the smallest files. The colour profile always \
-stays, since colours would change without it.
+All: everything, including GPS position. The default.
+All except location: camera, lens, date, exposure, copyright, edit history and the like; GPS position is removed, so photos can be shared without revealing where they were taken.
+Colour profile only: no EXIF or XMP at all, the smallest files. The colour profile always stays, since colours would change without it.
 
-The rotation tag is set to upright whenever the pixels were already turned upright, so \
-viewers do not turn the image twice. Metadata is read from JPEG, PNG, WebP and TIFF files.";
+The rotation tag is set to upright whenever the pixels were already turned upright, so viewers do not turn the image twice. GIF stores no metadata.";
 
 pub const JPEG_REPACK: &str = "\
 Lossless: repacks the JPEG without decoding it, like jpegtran. Every pixel stays exactly the \
@@ -721,12 +716,13 @@ pub const AVIF_RANGE: &str = "\
 Limited range stores brightness as 16-235 instead of 0-255, like video. Some video tools \
 expect it; for still images full range keeps more shades and is the better choice.";
 
-pub const WEBP_DISCORD: &str = "\
-Makes the file a two-frame animation that looks exactly like the still image: the second \
-frame repaints one corner pixel with its own colour, adding a few dozen bytes.
+pub const WEBP_DISCORD: &str = "Makes the file a two-frame animation that looks exactly like the still image: the second frame repaints one corner pixel with its own colour, adding a few dozen bytes.
 
-Discord only lets animated images be added to the GIF picker, so this lets a still WebP be \
-saved there. Other apps show it as the normal image.";
+Discord only lets animated images be added to the GIF picker, so this lets a still WebP be saved there. Other apps show it as the normal image.";
+
+pub const WEBP_DISCORD_INVERT: &str = "Puts the frames the other way round: first the single corner pixel on an empty canvas, for a moment, then the full image, played once.
+
+For viewers that stop on the last frame or show only part of the animation: they then stay on the full image. Off (the default) shows the full image first, which suits most apps.";
 
 pub const WEBP_PARTITION_LIMIT: &str = "\
 0-100. Allows the encoder to drop some detail in places where the image's first data \

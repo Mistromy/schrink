@@ -12,10 +12,13 @@ pub const ENC_NEED_MORE_OUTPUT: Status = 2;
 pub const DEC_SUCCESS: Status = 0;
 pub const DEC_NEED_IMAGE_OUT_BUFFER: Status = 5;
 pub const DEC_JPEG_NEED_MORE_OUTPUT: Status = 6;
+pub const DEC_BOX_NEED_MORE_OUTPUT: Status = 7;
 pub const DEC_BASIC_INFO: Status = 0x40;
 pub const DEC_COLOR_ENCODING: Status = 0x100;
 pub const DEC_FULL_IMAGE: Status = 0x1000;
 pub const DEC_JPEG_RECONSTRUCTION: Status = 0x2000;
+pub const DEC_BOX: Status = 0x4000;
+pub const DEC_BOX_COMPLETE: Status = 0x8000;
 
 pub const TYPE_UINT8: c_int = 2;
 pub const TYPE_UINT16: c_int = 3;
@@ -192,4 +195,8 @@ unsafe extern "C" {
     ) -> Status;
     pub fn JxlDecoderSetJPEGBuffer(dec: *mut c_void, data: *mut u8, size: usize) -> Status;
     pub fn JxlDecoderReleaseJPEGBuffer(dec: *mut c_void) -> usize;
+    pub fn JxlDecoderSetDecompressBoxes(dec: *mut c_void, on: c_int) -> Status;
+    pub fn JxlDecoderGetBoxType(dec: *mut c_void, kind: *mut [u8; 4], decompressed: c_int) -> Status;
+    pub fn JxlDecoderSetBoxBuffer(dec: *mut c_void, data: *mut u8, size: usize) -> Status;
+    pub fn JxlDecoderReleaseBoxBuffer(dec: *mut c_void) -> usize;
 }

@@ -162,9 +162,22 @@ image_failed:
 
 /* Decodes to RGBA, 8 or 16 bits native-endian. *pixels must be released with
  * shim_avif_free; *icc too, when set. */
+static void copy_out(const avifRWData *from, unsigned char **to, size_t *to_len) {
+    *to = NULL;
+    *to_len = 0;
+    if (from->size > 0) {
+        *to = (unsigned char *)malloc(from->size);
+        if (*to) {
+            memcpy(*to, from->data, from->size);
+            *to_len = from->size;
+        }
+    }
+}
+
 int shim_avif_decode(const unsigned char *data, size_t len, int threads, unsigned char **pixels,
                      int *width, int *height, int *bits, unsigned char **icc,
-                     size_t *icc_len, char *message, int message_len) {
+                     size_t *icc_len, unsigned char **exif, size_t *exif_len,
+                     unsigned char **xmp, size_t *xmp_len, char *message, int message_len) {
     avifDecoder *decoder = avifDecoderCreate();
     avifImage *image = avifImageCreateEmpty();
     avifRGBImage rgb;
@@ -174,6 +187,10 @@ int shim_avif_decode(const unsigned char *data, size_t len, int threads, unsigne
     *pixels = NULL;
     *icc = NULL;
     *icc_len = 0;
+    *exif = NULL;
+    *exif_len = 0;
+    *xmp = NULL;
+    *xmp_len = 0;
     if (!decoder || !image) {
         if (decoder) avifDecoderDestroy(decoder);
         if (image) avifImageDestroy(image);
@@ -209,13 +226,9 @@ int shim_avif_decode(const unsigned char *data, size_t len, int threads, unsigne
     *width = (int)image->width;
     *height = (int)image->height;
     *bits = (int)rgb.depth;
-    if (image->icc.size > 0) {
-        *icc = (unsigned char *)malloc(image->icc.size);
-        if (*icc) {
-            memcpy(*icc, image->icc.data, image->icc.size);
-            *icc_len = image->icc.size;
-        }
-    }
+    copy_out(&image->icc, icc, icc_len);
+    copy_out(&image->exif, exif, exif_len);
+    copy_out(&image->xmp, xmp, xmp_len);
     avifImageDestroy(image);
     avifDecoderDestroy(decoder);
     return 0;
