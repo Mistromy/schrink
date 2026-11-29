@@ -38,6 +38,8 @@ features = [
 
 [build-dependencies]
 cc = "1"
+# Turns assets/splash.png into raw pixels for the splash.
+png = "0.18"
 winresource = "0.1.34"
 
 [profile.release]

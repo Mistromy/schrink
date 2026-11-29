@@ -534,11 +534,20 @@ fn pinned_colors(ui: &mut egui::Ui, fixed: &mut Vec<[u8; 4]>) {
         fixed.clear();
     }
     let mut remove = None;
+    let picked = ui.data(|d| d.get_temp::<(egui::Id, [u8; 4])>(egui::Id::unique(EYEDROPPER_RESULT)));
     for (i, c) in fixed.iter_mut().enumerate() {
+        let id = ui.make_persistent_id(("pinned", i));
+        // A colour picked from the image for this row.
+        if let Some((target, rgba)) = picked
+            && target == id
+        {
+            *c = rgba;
+            ui.data_mut(|d| d.remove::<(egui::Id, [u8; 4])>(egui::Id::unique(EYEDROPPER_RESULT)));
+        }
         ui.horizontal(|ui| {
-            ui.color_edit_button_srgba_unmultiplied(c);
+            eyedropper_button(ui, id);
+            color_swatch(ui, c, id);
             // The text being typed is kept between frames until it is a valid colour.
-            let id = ui.make_persistent_id(("pinned", i));
             let mut text = ui
                 .data_mut(|d| d.get_temp::<String>(id))
                 .unwrap_or_else(|| quant::to_hex(*c));
@@ -560,6 +569,75 @@ fn pinned_colors(ui: &mut egui::Ui, fixed: &mut Vec<[u8; 4]>) {
     if let Some(i) = remove {
         fixed.remove(i);
     }
+}
+
+/// Temp data key: the id of the pinned colour waiting for a colour from the image.
+pub const EYEDROPPER: &str = "eyedropper";
+/// Temp data key: (that id, the colour picked), for the row to take.
+pub const EYEDROPPER_RESULT: &str = "eyedropper result";
+
+/// Starts or stops picking a colour from the image for the row `id`.
+fn eyedropper_button(ui: &mut egui::Ui, id: egui::Id) {
+    let key = egui::Id::unique(EYEDROPPER);
+    let picking = ui.data(|d| d.get_temp::<egui::Id>(key)) == Some(id);
+    let side = ui.spacing().interact_size.y;
+    let button = ui
+        .add_sized(egui::vec2(side, side), Button::new("").selected(picking))
+        .on_hover_text("Pick this colour from the original image. Esc cancels.");
+    let color = ui.visuals().text_color();
+    let c = button.rect.center();
+    let painter = ui.painter();
+    // A pipette: the tube from bottom left, the bulb top right.
+    painter.line_segment(
+        [c + egui::vec2(-4.5, 4.5), c + egui::vec2(1.5, -1.5)],
+        Stroke::new(2.0, color),
+    );
+    painter.circle_filled(c + egui::vec2(3.0, -3.0), 2.6, color);
+    if button.clicked() {
+        ui.data_mut(|d| {
+            if picking {
+                d.remove::<egui::Id>(key);
+            } else {
+                d.insert_temp(key, id);
+            }
+        });
+    }
+}
+
+/// A small colour swatch that opens egui's colour picker, smaller than egui's own popup,
+/// with an eyedropper button inside.
+fn color_swatch(ui: &mut egui::Ui, c: &mut [u8; 4], id: egui::Id) {
+    use egui::color_picker::{Alpha, color_picker_color32, show_color_at};
+    let popup_id = id.with("picker");
+    let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    let color = egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+    let size = egui::vec2(26.0, ui.spacing().interact_size.y);
+    let (rect, swatch) = ui.allocate_exact_size(size, egui::Sense::click());
+    let visuals = ui.style().interact_selectable(&swatch, open);
+    let inner = rect.shrink(2.0);
+    show_color_at(ui.painter(), color, inner);
+    ui.painter().rect_stroke(
+        inner.expand(1.0),
+        2.0,
+        visuals.bg_stroke,
+        egui::StrokeKind::Outside,
+    );
+    let swatch = swatch.on_hover_text("Click to edit the colour");
+    egui::Popup::menu(&swatch)
+        .id(popup_id)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            // egui's own popup is 275 wide, and the marker circle grows with it.
+            ui.spacing_mut().slider_width = 170.0;
+            let mut edited = color;
+            if color_picker_color32(ui, &mut edited, Alpha::OnlyBlend) {
+                *c = edited.to_srgba_unmultiplied();
+            }
+            ui.horizontal(|ui| {
+                eyedropper_button(ui, id);
+                ui.weak("Pick from the image");
+            });
+        });
 }
 
 fn gif_ui(ui: &mut egui::Ui, s: &mut gif::Settings, show: bool) {

@@ -7,6 +7,7 @@ mod crash;
 mod gpu_test;
 mod help;
 mod pixels;
+mod splash;
 mod ui;
 mod viewer;
 mod worker;
@@ -22,6 +23,13 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     crash::install();
+    // First, so it appears while everything else starts. Not when capturing its picture.
+    let capture = std::env::var_os("SCHRINK_CAPTURE_SPLASH").map(std::path::PathBuf::from);
+    let position = if capture.is_none() {
+        splash::show()
+    } else {
+        None
+    };
     // Set SCHRINK_CRASH_TEST to "panic" or "native" to check the crash report on a PC.
     match std::env::var("SCHRINK_CRASH_TEST").as_deref() {
         Ok("panic") => panic!("crash test requested"),
@@ -46,8 +54,11 @@ fn main() -> eframe::Result {
     // closer to the mouse.
     gpu.surface = egui_wgpu::SurfaceConfig::LOW_LATENCY;
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1280.0, 800.0])
+        .with_inner_size(splash::WINDOW)
         .with_drag_and_drop(true);
+    if let Some(p) = position {
+        viewport = viewport.with_position(p);
+    }
     // The title bar and Alt+Tab icon; the largest size in the .ico.
     let icon = include_bytes!("../assets/logo.ico");
     if let Ok(image) = image::load_from_memory_with_format(icon, image::ImageFormat::Ico) {
@@ -72,9 +83,10 @@ fn main() -> eframe::Result {
                 window: started.elapsed(),
                 first_frame: Default::default(),
             };
-            Ok(Box::new(ui::App::new(cc, stored, startup)?))
+            Ok(Box::new(ui::App::new(cc, stored, startup, capture)?))
         }),
     );
+    splash::close();
     if let Err(e) = &result {
         // "starting" stays set, so the next start tries another graphics API.
         crash::startup_failed(e);
@@ -100,8 +112,12 @@ fn choose_backend(stored: &mut config::Stored) -> wgpu::Backends {
         };
         backend = next;
         stored.set("backend", name);
+        // Tests the APIs again in the background once this start works, so a start that
+        // was only interrupted (closed before it drew) does not keep the fallback for good.
+        stored.remove("gpu_results");
     }
     // Cleared once the first frame is drawn.
     stored.set("starting", true);
     backend
 }
+

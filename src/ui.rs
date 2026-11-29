@@ -4,7 +4,7 @@ use crate::gpu_test::{self, Measured};
 use crate::{
     codec::{self, Target, avif, jxl, meta},
     config::{self, Startup, Stored},
-    controls::{Last, format_ui, gated, resize_ui},
+    controls::{self, Last, format_ui, gated, resize_ui},
     help,
     pixels::{Resize, Source},
     viewer::{Shown, Viewer},
@@ -416,6 +416,10 @@ pub struct App {
     paste_held: bool,
     /// The same for Ctrl+C.
     copy_held: bool,
+    /// Frames drawn so far.
+    frames: u32,
+    /// Save a screenshot here for the splash, then quit (SCHRINK_CAPTURE_SPLASH).
+    capture: Option<PathBuf>,
 }
 
 impl App {
@@ -423,7 +427,10 @@ impl App {
         cc: &eframe::CreationContext<'_>,
         stored: Stored,
         startup: Startup,
+        capture: Option<PathBuf>,
     ) -> Result<Self, String> {
+        // Always dark, whatever Windows uses: the splash is a picture of the dark window.
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
         let rs = cc
             .wgpu_render_state
             .clone()
@@ -464,6 +471,8 @@ impl App {
             frame_ms: 0.0,
             paste_held: false,
             copy_held: false,
+            frames: 0,
+            capture,
         };
         // A file dropped onto the exe arrives as an argument.
         if let Some(path) = std::env::args_os().nth(1) {
@@ -807,6 +816,57 @@ impl App {
         if (event || pressed_now) && self.right.current() {
             self.act(false, Action::Save(Destination::Clipboard));
         }
+    }
+
+    /// For SCHRINK_CAPTURE_SPLASH: once the window has settled, saves what it shows as the
+    /// splash picture and quits.
+    fn capture_splash(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.capture.clone() else {
+            return;
+        };
+        ctx.request_repaint();
+        if self.frames != 30 {
+            return;
+        }
+        ctx.request_screenshot(move |shot| {
+            let rgba: Vec<u8> = shot.pixels.iter().flat_map(|c| c.to_array()).collect();
+            let [w, h] = shot.size;
+            let saved = image::save_buffer(
+                &path,
+                &rgba,
+                w as u32,
+                h as u32,
+                image::ExtendedColorType::Rgba8,
+            );
+            std::process::exit(if saved.is_ok() { 0 } else { 1 });
+        });
+    }
+
+    /// The pinned colour waiting for the eyedropper, if any; Esc cancels it.
+    fn eyedropper(&mut self, ctx: &egui::Context, have_image: bool) -> Option<egui::Id> {
+        let key = egui::Id::unique(controls::EYEDROPPER);
+        let mut target = ctx.data(|d| d.get_temp::<egui::Id>(key));
+        if target.is_some() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            ctx.data_mut(|d| d.remove::<egui::Id>(key));
+            target = None;
+        }
+        self.viewer.picking = target.is_some() && have_image;
+        target
+    }
+
+    /// Hands a colour clicked in the viewer to the pinned colour that asked for it.
+    fn picked(&mut self, ctx: &egui::Context, target: egui::Id, src: Option<&Source>) {
+        let (Some(f), Some(src)) = (self.viewer.take_pick(), src) else {
+            return;
+        };
+        let img = &src.image;
+        let x = ((f[0] * img.width as f32) as u32).min(img.width - 1);
+        let y = ((f[1] * img.height as f32) as u32).min(img.height - 1);
+        let rgba = img.pixel(y as usize * img.width as usize + x as usize);
+        ctx.data_mut(|d| {
+            d.remove::<egui::Id>(egui::Id::unique(controls::EYEDROPPER));
+            d.insert_temp(egui::Id::unique(controls::EYEDROPPER_RESULT), (target, rgba));
+        });
     }
 
     /// Tests the graphics APIs in the background.
@@ -1181,11 +1241,15 @@ impl eframe::App for App {
             format!("Original {kind}")
         };
         let right = self.right.describe(src);
+        let picking = self.eyedropper(&ctx, src.is_some());
         let clicked = egui::CentralPanel::no_frame()
             .show(ui, |ui| self.viewer.show(ui, &left, &right))
             .inner;
         if clicked {
             self.set_left_open(!self.left_open);
+        }
+        if let Some(target) = picking {
+            self.picked(&ctx, target, src);
         }
 
         self.prefs_window(&ctx);
@@ -1210,6 +1274,12 @@ impl eframe::App for App {
         self.follow_view();
         self.commit(&ctx, true);
         self.debounce(&ctx);
+        self.frames += 1;
+        // The window shows after its first frame; the splash goes once that is on screen.
+        if self.frames == 2 {
+            crate::splash::close();
+        }
+        self.capture_splash(&ctx);
         let ms = frame_started.elapsed().as_secs_f32() * 1000.0;
         self.frame_ms += (ms - self.frame_ms) * 0.1;
     }

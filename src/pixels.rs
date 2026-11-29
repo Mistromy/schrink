@@ -100,7 +100,8 @@ impl Image {
         self.channels = 3;
     }
 
-    fn pixel(&self, i: usize) -> [u8; 4] {
+    /// 8-bit RGBA of the pixel at index `i` (row by row).
+    pub fn pixel(&self, i: usize) -> [u8; 4] {
         let step = self.bits as usize / 8;
         let base = i * self.channels as usize * step;
         let channel = |c: usize| {

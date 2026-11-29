@@ -60,12 +60,43 @@ fn vc_runtime() -> Result<Vec<PathBuf>, String> {
     Err(format!("no x64 runtime under {}", redist.display()))
 }
 
+/// assets/splash.png as raw BGRA pixels in OUT_DIR, so the splash shows without decoding
+/// anything. Without the PNG, the splash is left out.
+fn splash(root: &Path) {
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let (mut w, mut h, mut bgra) = (0u32, 0u32, Vec::new());
+    if let Ok(file) = fs::File::open(root.join("assets/splash.png")) {
+        let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+        decoder.set_transformations(png::Transformations::normalize_to_color8());
+        let mut reader = decoder.read_info().expect("assets/splash.png: not a PNG");
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).expect("assets/splash.png: broken");
+        let channels = info.color_type.samples();
+        assert!(channels >= 3, "assets/splash.png: must be RGB or RGBA");
+        (w, h) = (info.width, info.height);
+        bgra = buf[..info.buffer_size()]
+            .chunks_exact(channels)
+            .flat_map(|p| [p[2], p[1], p[0], 255])
+            .collect();
+    }
+    fs::write(out.join("splash.bgra"), bgra).unwrap();
+    fs::write(
+        out.join("splash_size.rs"),
+        format!("const SPLASH_WIDTH: u32 = {w};
+const SPLASH_HEIGHT: u32 = {h};
+"),
+    )
+    .unwrap();
+}
+
 fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let jxl = root.join("codecs/x64-windows");
     let avif = root.join("codecs/avif");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/logo.ico");
+    println!("cargo:rerun-if-changed=assets/splash.png");
+    splash(&root);
 
     // The icon inside the exe, which Explorer, shortcuts and pinned taskbar buttons show.
     let mut resource = winresource::WindowsResource::new();

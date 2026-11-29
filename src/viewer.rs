@@ -43,6 +43,10 @@ pub struct Viewer {
     /// Points per texture pixel of the original.
     scale: f32,
     offset: Vec2,
+    /// The eyedropper is active: a click picks a point instead of panning.
+    pub picking: bool,
+    /// Where the eyedropper clicked, as fractions of the image.
+    pick: Option<[f32; 2]>,
 }
 
 struct Gpu {
@@ -84,6 +88,8 @@ impl Viewer {
             fit: true,
             scale: 1.0,
             offset: Vec2::ZERO,
+            picking: false,
+            pick: None,
         }
     }
 
@@ -128,6 +134,11 @@ impl Viewer {
                 g.b = view;
             }
         });
+    }
+
+    /// Where the eyedropper clicked, once, as fractions of the image.
+    pub fn take_pick(&mut self) -> Option<[f32; 2]> {
+        self.pick.take()
     }
 
     /// The part of the image on screen, as fractions (x0, y0, x1, y1).
@@ -308,7 +319,20 @@ impl Viewer {
             self.offset += resp.drag_delta();
             self.fit = false;
         }
-        if resp.hover_pos().is_some_and(near) {
+        if self.picking {
+            let whole = size * self.scale;
+            let at = |p: Pos2| (p - rect.min - self.offset) / whole;
+            let inside = |p: Pos2| image.contains(p);
+            if resp.hover_pos().is_some_and(inside) {
+                ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+            }
+            if resp.clicked_by(PointerButton::Primary)
+                && let Some(p) = resp.interact_pointer_pos().filter(|p| inside(*p))
+            {
+                let f = at(p);
+                self.pick = Some([f.x.clamp(0.0, 1.0), f.y.clamp(0.0, 1.0)]);
+            }
+        } else if resp.hover_pos().is_some_and(near) {
             let icon = if self.vertical {
                 CursorIcon::ResizeVertical
             } else {

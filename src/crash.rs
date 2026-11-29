@@ -176,6 +176,8 @@ fn report(text: &str, details: &str) {
         return;
     }
     write_log(details);
+    // The message box must not sit behind the splash.
+    crate::splash::close();
     let mut text = text.to_owned();
     if let Some(path) = log_path() {
         let _ = write!(text, "\n\nDetails were saved to:\n{}", path.display());

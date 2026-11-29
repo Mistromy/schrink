@@ -2730,6 +2730,7 @@ dependencies = [
  "libwebp-sys",
  "mozjpeg-sys",
  "oxipng",
+ "png",
  "pollster 0.4.0",
  "rfd",
  "winresource",
