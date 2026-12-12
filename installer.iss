@@ -3,9 +3,9 @@
 ; Non-commercial use only.
 
 #define MyAppName "Schrink"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Mistromy"
-#define MyAppURL "https://github.com/mistromy"
+#define MyAppURL "https://github.com/mistromy/schrink"
 #define MyAppExeName "schrink.exe"
 #define DoubleAmp(Value) StringChange(Value, "&", "&&")
 #define EscapeConstArgument(Value) StringChange(StringChange(StringChange(Value, "%", "%25"), ",", "%2c"), "}", "%7d")

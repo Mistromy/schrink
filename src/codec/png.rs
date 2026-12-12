@@ -62,40 +62,48 @@ impl Default for Settings {
 }
 
 pub fn encode(img: &Image, s: &Settings, meta: &super::meta::Metadata) -> Result<Vec<u8>, String> {
+    use super::timing::step;
     let err = |e: &dyn std::fmt::Display| format!("PNG: {e}");
     let mut raw = if s.reduce_palette {
         quantize(img, s)?
     } else {
-        let color = match img.channels {
-            4 => ColorType::RGBA,
-            _ => ColorType::RGB {
-                transparent_color: None,
-            },
-        };
-        let (depth, data) = if img.bits == 16 {
-            // PNG stores 16-bit samples big-endian.
-            let data = img
-                .data
-                .chunks_exact(2)
-                .flat_map(|c| u16::from_ne_bytes([c[0], c[1]]).to_be_bytes())
-                .collect();
-            (BitDepth::Sixteen, data)
-        } else {
-            (BitDepth::Eight, img.data.clone())
-        };
-        RawImage::new(img.width, img.height, color, depth, data).map_err(|e| err(&e))?
+        step("Convert pixels", || -> Result<RawImage, String> {
+            let color = match img.channels {
+                4 => ColorType::RGBA,
+                _ => ColorType::RGB {
+                    transparent_color: None,
+                },
+            };
+            let (depth, data) = if img.bits == 16 {
+                // PNG stores 16-bit samples big-endian.
+                let data = img
+                    .data
+                    .chunks_exact(2)
+                    .flat_map(|c| u16::from_ne_bytes([c[0], c[1]]).to_be_bytes())
+                    .collect();
+                (BitDepth::Sixteen, data)
+            } else {
+                (BitDepth::Eight, img.data.clone())
+            };
+            RawImage::new(img.width, img.height, color, depth, data).map_err(|e| err(&e))
+        })?
     };
-    if let Some(icc) = &img.icc {
-        raw.add_icc_profile(icc);
-    }
-    if let Some(exif) = &meta.exif {
-        raw.add_png_chunk(*b"eXIf", exif.clone());
-    }
-    if let Some(xmp) = &meta.xmp {
-        // iTXt: keyword, no compression, empty language and translated keyword, then the XML.
-        let mut chunk = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec();
-        chunk.extend_from_slice(xmp);
-        raw.add_png_chunk(*b"iTXt", chunk);
+    if img.icc.is_some() || !meta.is_empty() {
+        step("Add metadata", || {
+            if let Some(icc) = &img.icc {
+                raw.add_icc_profile(icc);
+            }
+            if let Some(exif) = &meta.exif {
+                raw.add_png_chunk(*b"eXIf", exif.clone());
+            }
+            if let Some(xmp) = &meta.xmp {
+                // iTXt: keyword, no compression, empty language and translated keyword, then
+                // the XML.
+                let mut chunk = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec();
+                chunk.extend_from_slice(xmp);
+                raw.add_png_chunk(*b"iTXt", chunk);
+            }
+        });
     }
     let mut opts = Options::from_preset(s.level.min(6));
     opts.interlace = Some(s.interlace);
@@ -132,11 +140,11 @@ pub fn encode(img: &Image, s: &Settings, meta: &super::meta::Metadata) -> Result
     opts.palette_reduction = s.palette_reduction;
     opts.grayscale_reduction = s.grayscale_reduction;
     opts.scale_16 = s.scale_16;
-    raw.create_optimized_png(&opts).map_err(|e| err(&e))
+    step("Compress (oxipng)", || raw.create_optimized_png(&opts)).map_err(|e| err(&e))
 }
 
 fn quantize(img: &Image, s: &Settings) -> Result<RawImage, String> {
-    let rgba = img.to_rgba8();
+    let rgba = super::timing::step("Convert pixels", || img.to_rgba8());
     let (palette, indices) = super::quant::quantize(&rgba, img.width, img.height, &s.palette)?;
     let palette = palette
         .iter()

@@ -8,6 +8,7 @@ pub mod meta;
 pub mod png;
 pub mod quant;
 pub mod score;
+pub mod timing;
 pub mod webp;
 
 use crate::pixels::{self, Image};
@@ -263,15 +264,26 @@ pub fn encode(
                 // The JPEG with its metadata kept, scrubbed or dropped; that version is what
                 // the JPEG XL file rebuilds exactly.
                 let j = meta::filter_jpeg(j, s.metadata);
-                let bytes = jxl::recompress_jpeg(&j, &js, cancel)?;
-                if jxl::reconstruct_jpeg(&bytes, s.threads, cancel)? != j {
+                let bytes = timing::step("Recompress JPEG (libjxl)", || {
+                    jxl::recompress_jpeg(&j, &js, cancel)
+                })?;
+                let rebuilt = timing::step("Check JPEG rebuild", || {
+                    jxl::reconstruct_jpeg(&bytes, s.threads, cancel)
+                })?;
+                if rebuilt != j {
                     return Err("check failed: the rebuilt JPEG differs from the original".into());
                 }
                 return Ok((bytes, true));
             }
-            jxl::encode(img, &js, meta, cancel)?
+            timing::step("Encode (libjxl)", || jxl::encode(img, &js, meta, cancel))?
         }
-        Format::Avif => avif::encode(img, &s.avif, threads, meta)?,
+        Format::Avif => {
+            let name = match s.avif.resolved_encoder() {
+                avif::Encoder::Aom => "Encode (aom)",
+                _ => "Encode (SVT-AV1)",
+            };
+            timing::step(name, || avif::encode(img, &s.avif, threads, meta))?
+        }
         Format::Webp => webp::encode(img, &s.webp, meta)?,
         Format::Jpeg => match jpeg.filter(|_| s.jpeg.lossless) {
             Some(j) => jpeg::repack(j, &s.jpeg, s.metadata)?,

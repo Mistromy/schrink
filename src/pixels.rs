@@ -9,6 +9,7 @@ use std::{
     fs,
     io::Cursor,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 /// Interleaved RGB or RGBA, 8 or 16 bits (native endian).
@@ -118,6 +119,12 @@ impl Image {
     }
 
     pub fn preview(&self, limit: u32) -> Preview {
+        self.preview_timed(limit).0
+    }
+
+    /// The preview, how long the 8-bit copy took and how long the zoomed-out copies took.
+    pub fn preview_timed(&self, limit: u32) -> (Preview, Duration, Duration) {
+        let started = Instant::now();
         let f = self.width.max(self.height).div_ceil(limit).max(1);
         let (width, height) = (self.width.div_ceil(f), self.height.div_ceil(f));
         let count = width as usize * height as usize;
@@ -145,13 +152,16 @@ impl Image {
                 }
             }
         }
+        let to_8bit = started.elapsed();
+        let started = Instant::now();
         let mips = mips(width, height, &rgba);
-        Preview {
+        let preview = Preview {
             width,
             height,
             rgba,
             mips,
-        }
+        };
+        (preview, to_8bit, started.elapsed())
     }
 
     /// The `w` x `h` pixels starting at `x`, `y`.

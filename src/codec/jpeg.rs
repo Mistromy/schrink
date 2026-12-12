@@ -174,6 +174,15 @@ unsafe extern "C" {
 /// if chosen, progressive scans. Its metadata is kept as `keep` says; the EXIF orientation
 /// stays, since the pixels are not turned.
 pub fn repack(jpeg: &[u8], s: &Settings, keep: super::meta::Keep) -> Result<Vec<u8>, String> {
+    let bytes = super::timing::step("Repack JPEG (MozJPEG)", || repack_data(jpeg, s))?;
+    Ok(super::timing::step("Add metadata", || {
+        let kept = super::meta::filter_jpeg(jpeg, keep);
+        super::meta::with_segments(&bytes, &super::meta::jpeg_segments(&kept))
+    }))
+}
+
+/// The repacked image data, without metadata.
+fn repack_data(jpeg: &[u8], s: &Settings) -> Result<Vec<u8>, String> {
     let mut out = std::ptr::null_mut();
     let mut out_len: c_ulong = 0;
     let mut message = [0 as c_char; 200];
@@ -194,11 +203,7 @@ pub fn repack(jpeg: &[u8], s: &Settings, keep: super::meta::Keep) -> Result<Vec<
     }
     let bytes = unsafe { std::slice::from_raw_parts(out, out_len as usize) }.to_vec();
     unsafe { shim_jpeg_free(out) };
-    let kept = super::meta::filter_jpeg(jpeg, keep);
-    Ok(super::meta::with_segments(
-        &bytes,
-        &super::meta::jpeg_segments(&kept),
-    ))
+    Ok(bytes)
 }
 
 #[repr(C)]
@@ -277,15 +282,26 @@ fn encode_jpegli(img: &Image, rgb: &[u8], s: &Settings) -> Result<Vec<u8>, Strin
 }
 
 pub fn encode(img: &Image, s: &Settings, meta: &super::meta::Metadata) -> Result<Vec<u8>, String> {
-    let bytes = encode_pixels(img, s)?;
-    Ok(super::meta::into_jpeg(&bytes, meta))
+    use super::timing::step;
+    // JPEG has no alpha: transparent areas become white.
+    let rgb = step("Convert pixels", || img.to_rgb8_on_white());
+    let name = match s.encoder {
+        Encoder::MozJpeg => "Encode (MozJPEG)",
+        Encoder::Turbo => "Encode (MozJPEG, fast mode)",
+        Encoder::Jpegli => "Encode (jpegli)",
+    };
+    let bytes = step(name, || encode_pixels(img, &rgb, s))?;
+    if meta.is_empty() {
+        return Ok(bytes);
+    }
+    Ok(step("Add metadata", || {
+        super::meta::into_jpeg(&bytes, meta)
+    }))
 }
 
-fn encode_pixels(img: &Image, s: &Settings) -> Result<Vec<u8>, String> {
-    // JPEG has no alpha: transparent areas become white.
-    let rgb = img.to_rgb8_on_white();
+fn encode_pixels(img: &Image, rgb: &[u8], s: &Settings) -> Result<Vec<u8>, String> {
     if s.encoder == Encoder::Jpegli {
-        return encode_jpegli(img, &rgb, s);
+        return encode_jpegli(img, rgb, s);
     }
     let o = Options {
         quality: s.quality as c_int,

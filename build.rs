@@ -70,7 +70,9 @@ fn splash(root: &Path) {
         decoder.set_transformations(png::Transformations::normalize_to_color8());
         let mut reader = decoder.read_info().expect("assets/splash.png: not a PNG");
         let mut buf = vec![0; reader.output_buffer_size().unwrap()];
-        let info = reader.next_frame(&mut buf).expect("assets/splash.png: broken");
+        let info = reader
+            .next_frame(&mut buf)
+            .expect("assets/splash.png: broken");
         let channels = info.color_type.samples();
         assert!(channels >= 3, "assets/splash.png: must be RGB or RGBA");
         (w, h) = (info.width, info.height);
@@ -82,9 +84,11 @@ fn splash(root: &Path) {
     fs::write(out.join("splash.bgra"), bgra).unwrap();
     fs::write(
         out.join("splash_size.rs"),
-        format!("const SPLASH_WIDTH: u32 = {w};
+        format!(
+            "const SPLASH_WIDTH: u32 = {w};
 const SPLASH_HEIGHT: u32 = {h};
-"),
+"
+        ),
     )
     .unwrap();
 }

@@ -196,7 +196,11 @@ unsafe extern "C" {
     pub fn JxlDecoderSetJPEGBuffer(dec: *mut c_void, data: *mut u8, size: usize) -> Status;
     pub fn JxlDecoderReleaseJPEGBuffer(dec: *mut c_void) -> usize;
     pub fn JxlDecoderSetDecompressBoxes(dec: *mut c_void, on: c_int) -> Status;
-    pub fn JxlDecoderGetBoxType(dec: *mut c_void, kind: *mut [u8; 4], decompressed: c_int) -> Status;
+    pub fn JxlDecoderGetBoxType(
+        dec: *mut c_void,
+        kind: *mut [u8; 4],
+        decompressed: c_int,
+    ) -> Status;
     pub fn JxlDecoderSetBoxBuffer(dec: *mut c_void, data: *mut u8, size: usize) -> Status;
     pub fn JxlDecoderReleaseBoxBuffer(dec: *mut c_void) -> usize;
 }

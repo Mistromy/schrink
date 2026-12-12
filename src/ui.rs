@@ -877,7 +877,10 @@ impl App {
         let rgba = img.pixel(y as usize * img.width as usize + x as usize);
         ctx.data_mut(|d| {
             d.remove::<egui::Id>(egui::Id::unique(controls::EYEDROPPER));
-            d.insert_temp(egui::Id::unique(controls::EYEDROPPER_RESULT), (target, rgba));
+            d.insert_temp(
+                egui::Id::unique(controls::EYEDROPPER_RESULT),
+                (target, rgba),
+            );
         });
     }
 
@@ -1424,7 +1427,9 @@ fn save_buttons(ui: &mut egui::Ui, side: &Side, available: bool, actions: &mut V
                 None => hover.to_owned(),
             };
             let button = ui
-                .add_enabled_ui(ready, |ui| ui.add_sized(vec2(width, height), Button::new(label)))
+                .add_enabled_ui(ready, |ui| {
+                    ui.add_sized(vec2(width, height), Button::new(label))
+                })
                 .inner;
             if button.on_hover_text(with_note(hover)).clicked() {
                 actions.push(Action::Save(dest));
@@ -1437,7 +1442,9 @@ fn save_buttons(ui: &mut egui::Ui, side: &Side, available: bool, actions: &mut V
                 .to_owned(),
         };
         let button = ui
-            .add_enabled_ui(ready, |ui| ui.add_sized(vec2(height, height), Button::new("")))
+            .add_enabled_ui(ready, |ui| {
+                ui.add_sized(vec2(height, height), Button::new(""))
+            })
             .inner;
         copy_icon(ui, button.rect, copied.is_some(), ready);
         if button.on_hover_text(with_note(hover)).clicked() {
@@ -1458,7 +1465,11 @@ fn copy_icon(ui: &egui::Ui, rect: egui::Rect, done: bool, enabled: bool) {
     let stroke = egui::Stroke::new(1.2, color);
     let c = rect.center();
     if done {
-        let points = vec![c + vec2(-4.5, 0.0), c + vec2(-1.5, 3.5), c + vec2(4.5, -3.5)];
+        let points = vec![
+            c + vec2(-4.5, 0.0),
+            c + vec2(-1.5, 3.5),
+            c + vec2(4.5, -3.5),
+        ];
         painter.add(egui::Shape::line(points, egui::Stroke::new(1.6, color)));
         return;
     }
@@ -1662,9 +1673,14 @@ fn stats(
                 text(ui, "showing the previous result".into(), weak);
             } else if let Some(r) = result {
                 let enc = format!("enc {} ({})", secs(r.time), secs(r.total));
-                text(ui, enc, weak).on_hover_ui(|ui| time_breakdown(ui, r));
+                let tooltip = |text: String| {
+                    move |ui: &mut egui::Ui| {
+                        ui.label(RichText::new(text).monospace());
+                    }
+                };
+                text(ui, enc, weak).on_hover_ui(tooltip(encode_tooltip(r)));
                 text(ui, format!("dec {}", secs(r.decode_time)), weak)
-                    .on_hover_ui(|ui| time_breakdown(ui, r));
+                    .on_hover_ui(tooltip(decode_tooltip(r)));
             } else {
                 ui.label(" ");
                 ui.label(" ");
@@ -1711,67 +1727,131 @@ fn stats(
     });
 }
 
-/// Where the time of one result went, as a table of numbers.
-fn time_breakdown(ui: &mut egui::Ui, r: &Encoded) {
-    let secs = |d: Duration| format!("{:.2} s", d.as_secs_f32());
-    let weak = ui.visuals().weak_text_color();
-    egui::Grid::new("time breakdown")
-        .num_columns(3)
-        .spacing([14.0, 2.0])
-        .show(ui, |ui| {
-            let line = |ui: &mut egui::Ui, name: &str, value: String, note: String| {
-                ui.label(name);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.monospace(value);
-                });
-                ui.colored_label(weak, note);
-                ui.end_row();
-            };
-            if r.resize_time >= Duration::from_millis(1) {
-                line(ui, "Resize", secs(r.resize_time), String::new());
+/// One line of a timing tooltip.
+enum TimeRow {
+    /// Name, time, and text after the time.
+    Line(String, Duration, String),
+    /// A line across, above the totals.
+    Rule,
+}
+
+/// "0.84 s" and "(843 ms)".
+fn seconds_and_ms(d: Duration) -> (String, String) {
+    let s = d.as_secs_f64();
+    (format!("{s:.2} s"), format!("({:.0} ms)", s * 1000.0))
+}
+
+/// The rows as aligned monospace text: names on the left, times right-aligned.
+fn time_table(rows: &[TimeRow]) -> String {
+    let lines: Vec<_> = rows
+        .iter()
+        .filter_map(|r| match r {
+            TimeRow::Line(name, d, extra) => {
+                let (s, ms) = seconds_and_ms(*d);
+                Some((name, s, ms, extra))
             }
-            let encode: Duration = r.attempts.iter().map(|a| a.time).sum();
-            let tries = r.attempts.len();
-            let note = if tries > 1 {
-                format!("{tries} tries")
-            } else {
-                String::new()
-            };
-            line(ui, "Encode", secs(encode), note);
-            if tries > 1 {
-                let used = r.found_quality;
-                for a in &r.attempts {
-                    let q = a.quality.map_or("–".to_owned(), |q| format!("{q:.0}"));
-                    let mut result = size_text(a.size);
-                    if let Some(score) = a.score {
-                        result += &format!(", score {score:.1}");
-                    }
-                    if a.quality.is_some() && a.quality == used && a.size == r.bytes.len() {
-                        result += "  ← used";
-                    }
-                    line(ui, &format!("   quality {q}"), secs(a.time), result);
+            TimeRow::Rule => None,
+        })
+        .collect();
+    let width = |f: &dyn Fn(&(&String, String, String, &String)) -> usize| {
+        lines.iter().map(f).max().unwrap_or(0)
+    };
+    let name_w = width(&|l| l.0.chars().count());
+    let s_w = width(&|l| l.1.len());
+    let ms_w = width(&|l| l.2.len());
+    let rule = "─".repeat(name_w + 2 + s_w + 1 + ms_w);
+    let mut lines = lines.into_iter();
+    let mut out = Vec::new();
+    for r in rows {
+        match r {
+            TimeRow::Rule => out.push(rule.clone()),
+            TimeRow::Line(..) => {
+                let Some((name, s, ms, extra)) = lines.next() else {
+                    continue;
+                };
+                let pad = name_w - name.chars().count();
+                let mut line = format!("{name}{}  {s:>s_w$} {ms:>ms_w$}", " ".repeat(pad));
+                if !extra.is_empty() {
+                    line += "   ";
+                    line += extra;
                 }
+                out.push(line);
             }
-            let checks = r.time.saturating_sub(r.resize_time + encode);
-            if checks >= Duration::from_millis(10) {
-                line(ui, "Scoring", secs(checks), "decoding and scoring each try".to_owned());
-            }
-            line(ui, "Decode", secs(r.decode_time), "as a viewer would".to_owned());
-            line(ui, "Display", secs(r.preview_time), String::new());
-            line(ui, "Total", secs(r.total), String::new());
-            if r.score.is_some() && r.score_time > Duration::ZERO {
-                line(ui, "Score", secs(r.score_time), "afterwards".to_owned());
-            }
-        });
-    if r.region.is_some() {
-        ui.colored_label(
-            weak,
-            format!("Only the part on screen: {:.0}% of the image.", r.fraction * 100.0),
-        );
+        }
     }
-    if r.verified {
-        ui.colored_label(weak, "The JPEG rebuilt from this file matches the original exactly.");
+    out.join("\n")
+}
+
+fn decode_total(r: &Encoded) -> Duration {
+    r.decode_time + r.to_8bit_time + r.mips_time
+}
+
+/// The totals under both tooltips; the first one is the tooltip's own.
+fn totals(r: &Encoded, encode_first: bool) -> Vec<TimeRow> {
+    let line = |name: &str, d| TimeRow::Line(name.to_owned(), d, String::new());
+    let enc = line("Encode total", r.time);
+    let dec = line("Decode total", decode_total(r));
+    let (first, second) = if encode_first { (enc, dec) } else { (dec, enc) };
+    vec![
+        TimeRow::Rule,
+        first,
+        second,
+        line("Combined total", r.total),
+    ]
+}
+
+/// The "enc" tooltip: every step of the encode, or every try of a target search.
+fn encode_tooltip(r: &Encoded) -> String {
+    let mut rows: Vec<TimeRow> = r
+        .steps
+        .iter()
+        .map(|(name, d)| TimeRow::Line(name.clone(), *d, String::new()))
+        .collect();
+    if r.found_quality.is_some() {
+        let mut used_shown = false;
+        for (i, a) in r.attempts.iter().enumerate() {
+            let quality = a.quality.map_or("–".to_owned(), |q| format!("{q:.0}"));
+            let outcome = match a.score {
+                Some(score) => format!("score {score:.1}"),
+                None => size_text(a.size),
+            };
+            let mut name = format!("Try {}: quality {quality} → {outcome}", i + 1);
+            let mut extra = String::new();
+            if a.check > Duration::ZERO {
+                name += "   encode";
+                let (s, ms) = seconds_and_ms(a.check);
+                extra = format!("check {s} {ms}");
+            }
+            let used = !used_shown && a.quality == r.found_quality && a.size == r.bytes.len();
+            if used {
+                used_shown = true;
+                if !extra.is_empty() {
+                    extra += "  ";
+                }
+                extra += "← used";
+            }
+            rows.push(TimeRow::Line(name, a.time, extra));
+        }
     }
+    rows.extend(totals(r, true));
+    time_table(&rows)
+}
+
+/// The "dec" tooltip: decoding the result and preparing it for display.
+fn decode_tooltip(r: &Encoded) -> String {
+    let line = |name: &str, d| TimeRow::Line(name.to_owned(), d, String::new());
+    let note = if r.decode_reused {
+        "done while checking the last try; counted once"
+    } else {
+        ""
+    };
+    let mut rows = vec![
+        TimeRow::Line("Decode the file".to_owned(), r.decode_time, note.to_owned()),
+        line("Convert to 8-bit", r.to_8bit_time),
+        line("Zoomed-out copies", r.mips_time),
+    ];
+    rows.extend(totals(r, false));
+    time_table(&rows)
 }
 
 /// For large images: what part was encoded, and a button to encode all of it.

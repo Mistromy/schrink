@@ -435,39 +435,44 @@ pub fn format_ui(
         s.format.name().to_owned()
     };
     let row = ui.horizontal(|ui| {
-    let combo = ComboBox::from_id_salt("format")
-        .selected_text(current)
-        .show_ui(ui, |ui| {
-            if ui
-                .selectable_label(s.keep_format, &original_label)
-                .clicked()
-            {
-                s.keep_format = true;
-                if let Some(f) = original {
-                    s.format = f;
+        let combo = ComboBox::from_id_salt("format")
+            .selected_text(current)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(s.keep_format, &original_label)
+                    .clicked()
+                {
+                    s.keep_format = true;
+                    if let Some(f) = original {
+                        s.format = f;
+                    }
                 }
-            }
-            for &f in &Format::ALL {
-                let on = !s.keep_format && s.format == f;
-                if ui.selectable_label(on, f.name()).clicked() {
-                    s.keep_format = false;
-                    s.format = f;
+                for &f in &Format::ALL {
+                    let on = !s.keep_format && s.format == f;
+                    if ui.selectable_label(on, f.name()).clicked() {
+                        s.keep_format = false;
+                        s.format = f;
+                    }
                 }
-            }
-        });
-    help::attach(&combo.response, help::FORMAT);
-    let reset = Row::of(ui, combo.response.rect).0;
-    // Rarely needed, so it sits small next to the picker instead of among the settings.
-    if s.format == Format::Webp {
-        let d = webp::Settings::default();
-        checkbox(ui, &mut s.webp.discord, "Discord", help::WEBP_DISCORD)
-            .reset(&mut s.webp.discord, d.discord);
-        if s.webp.discord {
-            checkbox(ui, &mut s.webp.discord_invert, "Invert", help::WEBP_DISCORD_INVERT)
+            });
+        help::attach(&combo.response, help::FORMAT);
+        let reset = Row::of(ui, combo.response.rect).0;
+        // Rarely needed, so it sits small next to the picker instead of among the settings.
+        if s.format == Format::Webp {
+            let d = webp::Settings::default();
+            checkbox(ui, &mut s.webp.discord, "Discord", help::WEBP_DISCORD)
+                .reset(&mut s.webp.discord, d.discord);
+            if s.webp.discord {
+                checkbox(
+                    ui,
+                    &mut s.webp.discord_invert,
+                    "Invert",
+                    help::WEBP_DISCORD_INVERT,
+                )
                 .reset(&mut s.webp.discord_invert, d.discord_invert);
+            }
         }
-    }
-    reset
+        reset
     });
     if row.inner {
         s.keep_format = false;
@@ -534,7 +539,8 @@ fn pinned_colors(ui: &mut egui::Ui, fixed: &mut Vec<[u8; 4]>) {
         fixed.clear();
     }
     let mut remove = None;
-    let picked = ui.data(|d| d.get_temp::<(egui::Id, [u8; 4])>(egui::Id::unique(EYEDROPPER_RESULT)));
+    let picked =
+        ui.data(|d| d.get_temp::<(egui::Id, [u8; 4])>(egui::Id::unique(EYEDROPPER_RESULT)));
     for (i, c) in fixed.iter_mut().enumerate() {
         let id = ui.make_persistent_id(("pinned", i));
         // A colour picked from the image for this row.

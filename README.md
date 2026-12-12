@@ -4,6 +4,7 @@ Simple, fast rust program to compress photos into common formats with a preview
 
 # Features:
 
+- instant loading
 - Image comparison and viewer  
 - before & after slider and Difference blending mode
 - jpeg -> jxl recompression
@@ -126,6 +127,9 @@ Compare 2 Compression types:
 ![Compare compresison mode](assets/images/screenshot_compare.jxl)  
 View Difference:
 ![Difference view](assets/images/screenshot_difference.webp)
+
+# Note:
+Schrink's development heavily leaned on the use of AI, but the tool was made for anyone who needs to make file smaller while retaining control over quality, artists who need to make huge files smaller, photographers, archivers, etc. This is a passion project made to fill in the gap between the features offered by codecs and such, and the features used by gui tools as well as how simple they are to use.
 
 # Credits:
 

@@ -114,4 +114,3 @@ fn choose_backend(stored: &mut config::Stored) -> wgpu::Backends {
     crash::set_graphics(&name);
     wgpu::Backends::from_comma_list(&name)
 }
-

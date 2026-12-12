@@ -42,6 +42,19 @@ pub fn quantize(
     height: u32,
     p: &Palette,
 ) -> Result<(Vec<[u8; 4]>, Vec<u8>), String> {
+    let started = std::time::Instant::now();
+    let out = quantize_inner(rgba, width, height, p)?;
+    let name = format!("Choose palette ({} colours)", out.0.len());
+    super::timing::record(name, started.elapsed());
+    Ok(out)
+}
+
+fn quantize_inner(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    p: &Palette,
+) -> Result<(Vec<[u8; 4]>, Vec<u8>), String> {
     let err = |e: imagequant::Error| format!("palette: {e}");
     let pixels: Vec<imagequant::RGBA> = rgba
         .chunks_exact(4)

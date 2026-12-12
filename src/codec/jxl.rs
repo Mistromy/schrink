@@ -583,10 +583,7 @@ pub fn decode(
 }
 
 /// Decodes a source file, with its EXIF and XMP boxes.
-pub fn decode_with_metadata(
-    jxl: &[u8],
-    cancel: &Cancel,
-) -> Result<(Image, super::meta::Metadata)> {
+pub fn decode_with_metadata(jxl: &[u8], cancel: &Cancel) -> Result<(Image, super::meta::Metadata)> {
     let mut boxes = Boxes::default();
     let img = decode_inner(jxl, None, 0, cancel, Some(&mut boxes))?;
     Ok((img, super::meta::Metadata::new(boxes.exif, boxes.xmp)))

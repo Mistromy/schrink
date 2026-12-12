@@ -14,18 +14,24 @@ use std::{
 pub struct Encoded {
     pub bytes: Vec<u8>,
     pub preview: Preview,
-    /// From the start of the job until the encode (or target search) finished.
+    /// Encode total: the sum of `steps`, or of the steps before the search and every try.
     pub time: Duration,
-    /// Resizing (and cutting out the part on screen) before encoding.
-    pub resize_time: Duration,
+    /// The steps before encoding (resize, cutting out the part on screen) and, without a
+    /// target search, the encoder's own steps.
+    pub steps: Vec<(String, Duration)>,
     /// Every encode, in order: more than one for a target search.
     pub attempts: Vec<Attempt>,
     /// Time to decode the result, as a viewer would.
     pub decode_time: Duration,
-    /// Time to compute the score, and to prepare the result for display.
+    /// A score target already decoded the result while checking it, so that decode is part
+    /// of the encode total too, and the combined total counts it once.
+    pub decode_reused: bool,
+    /// Time to compute the score.
     pub score_time: Duration,
-    pub preview_time: Duration,
-    /// From the start of the job until the result was ready.
+    /// Preparing the result for display: the 8-bit copy, and the zoomed-out copies.
+    pub to_8bit_time: Duration,
+    pub mips_time: Duration,
+    /// Encode total plus decode total.
     pub total: Duration,
     /// Output size, which differs from the source when resized.
     pub width: u32,
@@ -44,6 +50,7 @@ pub struct Encoded {
     /// The target could not be reached within the quality range.
     pub missed: bool,
     /// Set for JPEG recompression, once the JPEG was rebuilt and compared.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub verified: bool,
 }
 
@@ -55,7 +62,12 @@ pub struct Attempt {
     pub size: usize,
     /// For a score target.
     pub score: Option<f64>,
+    /// Encoding this try.
     pub time: Duration,
+    /// For a score target: decoding and scoring this try to check it.
+    pub check: Duration,
+    /// The encoder's steps for this try.
+    pub steps: Vec<(String, Duration)>,
 }
 
 pub enum Event {
@@ -245,11 +257,15 @@ fn encode(
     limit: u32,
     cancel: &Cancel,
 ) -> Result<(Encoded, Option<Pending>), String> {
-    let start = Instant::now();
+    let mut steps = Vec::new();
+    let started = Instant::now();
     let resized = match r.target(src.image.width, src.image.height) {
         Some((w, h)) => Some(pixels::resize(&src.image, w, h, r.filter)?),
         None => None,
     };
+    if resized.is_some() {
+        steps.push(("Resize".to_owned(), started.elapsed()));
+    }
     let whole = resized.as_ref().unwrap_or(&src.image);
     let (width, height) = (whole.width, whole.height);
     // The region, moved onto the resized image's pixels.
@@ -262,8 +278,11 @@ fn encode(
         let y1 = (((y + h) as f64 * fy).ceil() as u32).clamp(y0 + 1, height);
         [x0, y0, x1 - x0, y1 - y0]
     });
+    let started = Instant::now();
     let cropped = crop.map(|[x, y, w, h]| whole.crop(x, y, w, h));
-    let resize_time = start.elapsed();
+    if cropped.is_some() {
+        steps.push(("Cut out part on screen".to_owned(), started.elapsed()));
+    }
     let image = cropped.as_ref().or(resized.as_ref()).unwrap_or(&src.image);
     let fraction = (image.width as f64 * image.height as f64) / (width as f64 * height as f64);
     let region = crop.map(|[x, y, w, h]| {
@@ -290,9 +309,11 @@ fn encode(
             return Err("cancelled".into());
         }
         let settings = q.map_or_else(|| s.clone(), |q| s.with_quality(q));
+        codec::timing::clear();
         let started = Instant::now();
         let (bytes, verified) = codec::encode(image, jpeg, &meta, &settings, cancel)?;
         let encode_time = started.elapsed();
+        let encoder_steps = codec::timing::take();
         let (decoded, decode_time, score) = if with_score {
             let started = Instant::now();
             let d = codec::decode(&bytes, s.format, icc, s.threads, cancel)?;
@@ -308,6 +329,8 @@ fn encode(
             size: bytes.len(),
             score: score.map(|s| s.0),
             time: encode_time,
+            check: decode_time + score.map_or(Duration::ZERO, |s| s.1),
+            steps: encoder_steps,
         });
         Ok(Try {
             quality: q.unwrap_or(0.0),
@@ -336,8 +359,31 @@ fn encode(
         })?,
         _ => (run(None, false)?, 1, false),
     };
-    let time = start.elapsed();
+    let searched = !matches!(s.target, Target::Off) && knob.is_some();
+    // Whole milliseconds, as the tooltip shows them, so its lines add up exactly.
+    let mut attempts = attempts.into_inner();
+    for a in &mut attempts {
+        a.time = whole_ms(a.time);
+        a.check = whole_ms(a.check);
+        for step in &mut a.steps {
+            step.1 = whole_ms(step.1);
+        }
+    }
+    for step in &mut steps {
+        step.1 = whole_ms(step.1);
+    }
+    if !searched && let Some(a) = attempts.first() {
+        steps.extend(a.steps.iter().cloned());
+    }
+    // The lines of the tooltip add up to exactly this.
+    let tries: Duration = if searched {
+        attempts.iter().map(|a| a.time + a.check).sum()
+    } else {
+        Duration::ZERO
+    };
+    let time = steps.iter().map(|s| s.1).sum::<Duration>() + tries;
 
+    let decode_reused = best.decoded.is_some();
     let (decoded, decode_time) = match best.decoded {
         Some(d) => (d, best.decode_time),
         None => {
@@ -346,10 +392,9 @@ fn encode(
             (d, started.elapsed())
         }
     };
-    let started = Instant::now();
-    let preview = decoded.preview(limit);
-    let preview_time = started.elapsed();
-    let searched = !matches!(s.target, Target::Off) && knob.is_some();
+    let (preview, to_8bit_time, mips_time) = decoded.preview_timed(limit);
+    let decode_time = whole_ms(decode_time);
+    let (to_8bit_time, mips_time) = (whole_ms(to_8bit_time), whole_ms(mips_time));
     let (score, score_time) = (best.score, best.score_time);
     let scoring = score.is_none() && s.measure;
     let pending = scoring.then(|| Pending {
@@ -361,12 +406,21 @@ fn encode(
         preview,
         bytes: best.bytes,
         time,
-        resize_time,
-        attempts: attempts.into_inner(),
+        steps,
+        attempts,
         decode_time,
+        decode_reused,
         score_time,
-        preview_time,
-        total: start.elapsed(),
+        to_8bit_time,
+        mips_time,
+        total: time
+            + to_8bit_time
+            + mips_time
+            + if decode_reused {
+                Duration::ZERO
+            } else {
+                decode_time
+            },
         width,
         height,
         format: s.format,
@@ -379,6 +433,11 @@ fn encode(
         missed,
     };
     Ok((encoded, pending))
+}
+
+/// Rounded to the nearest millisecond.
+fn whole_ms(d: Duration) -> Duration {
+    Duration::from_millis((d.as_secs_f64() * 1000.0).round() as u64)
 }
 
 /// Finds the quality that meets a goal, with as few encodes as possible.
@@ -789,6 +848,41 @@ mod feature_tests {
         assert_eq!(&b[first + 14..first + 17], &[0, 0, 0], "tiny frame first");
         let d = pixels::decode_simple(b).unwrap();
         assert_eq!((d.width, d.height), (src.image.width, src.image.height));
+    }
+
+    #[test]
+    fn timing_steps_add_up() {
+        let src = jpeg_with_exif("timing");
+        let names = |e: &Encoded| e.steps.iter().map(|s| s.0.clone()).collect::<Vec<_>>();
+        let sum = |e: &Encoded| e.steps.iter().map(|s| s.1).sum::<Duration>();
+        let webp = run(&src, &settings(Format::Webp, Keep::All));
+        assert_eq!(
+            names(&webp),
+            ["Convert pixels", "Encode (libwebp)", "Add metadata"]
+        );
+        assert_eq!(webp.time, sum(&webp));
+        let decode = webp.decode_time + webp.to_8bit_time + webp.mips_time;
+        assert_eq!(webp.total, webp.time + decode);
+        let mut gif = settings(Format::Gif, Keep::All);
+        gif.gif.palette.colors = 16;
+        let gif = run(&src, &gif);
+        let n = names(&gif);
+        assert_eq!(n[0], "Convert pixels");
+        assert!(n[1].starts_with("Choose palette ("), "{n:?}");
+        assert_eq!(n[2], "Write GIF");
+        let mut jxl = settings(Format::Jxl, Keep::All);
+        jxl.jxl.recompress_jpeg = true;
+        let jxl = run(&src, &jxl);
+        assert_eq!(
+            names(&jxl),
+            ["Recompress JPEG (libjxl)", "Check JPEG rebuild"]
+        );
+        let mut sized = settings(Format::Webp, Keep::All);
+        sized.target = Target::Size(1.5);
+        let sized = run(&src, &sized);
+        assert!(sized.steps.is_empty(), "tries are listed instead");
+        let tries: Duration = sized.attempts.iter().map(|a| a.time + a.check).sum();
+        assert_eq!(sized.time, tries);
     }
 
     #[test]

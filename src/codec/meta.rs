@@ -22,7 +22,10 @@ impl Keep {
     ];
 
     pub fn key(self) -> &'static str {
-        Self::ALL.iter().find(|k| k.0 == self).map_or("all", |k| k.1)
+        Self::ALL
+            .iter()
+            .find(|k| k.0 == self)
+            .map_or("all", |k| k.1)
     }
 
     pub fn from_key(key: &str) -> Option<Self> {

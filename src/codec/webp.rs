@@ -94,7 +94,7 @@ impl Default for Settings {
 
 pub fn encode(img: &Image, s: &Settings, meta: &super::meta::Metadata) -> Result<Vec<u8>, String> {
     // libwebp takes 8-bit input only.
-    let rgba = img.to_rgba8();
+    let rgba = super::timing::step("Convert pixels", || img.to_rgba8());
     let mut config = w::WebPConfig::new().map_err(|_| "WebP: wrong libwebp version")?;
     config.lossless = s.lossless as c_int;
     config.quality = s.quality;
@@ -132,35 +132,39 @@ pub fn encode(img: &Image, s: &Settings, meta: &super::meta::Metadata) -> Result
         return Err("WebP: invalid settings".into());
     }
 
-    let bitstream = unsafe {
-        let mut picture = w::WebPPicture::new().map_err(|_| "WebP: wrong libwebp version")?;
-        picture.use_argb = s.lossless as c_int;
-        picture.width = img.width as c_int;
-        picture.height = img.height as c_int;
-        let stride = img.width as c_int * 4;
-        if w::WebPPictureImportRGBA(&mut picture, rgba.as_ptr(), stride) == 0 {
+    let bitstream = super::timing::step("Encode (libwebp)", || -> Result<Vec<u8>, String> {
+        Ok(unsafe {
+            let mut picture = w::WebPPicture::new().map_err(|_| "WebP: wrong libwebp version")?;
+            picture.use_argb = s.lossless as c_int;
+            picture.width = img.width as c_int;
+            picture.height = img.height as c_int;
+            let stride = img.width as c_int * 4;
+            if w::WebPPictureImportRGBA(&mut picture, rgba.as_ptr(), stride) == 0 {
+                w::WebPPictureFree(&mut picture);
+                return Err("WebP: image too large or out of memory".into());
+            }
+            let mut writer = MaybeUninit::<w::WebPMemoryWriter>::uninit();
+            w::WebPMemoryWriterInit(writer.as_mut_ptr());
+            let mut writer = writer.assume_init();
+            picture.writer = Some(w::WebPMemoryWrite);
+            picture.custom_ptr = (&raw mut writer).cast();
+            let ok = w::WebPEncode(&config, &mut picture) != 0;
+            let code = picture.error_code;
             w::WebPPictureFree(&mut picture);
-            return Err("WebP: image too large or out of memory".into());
-        }
-        let mut writer = MaybeUninit::<w::WebPMemoryWriter>::uninit();
-        w::WebPMemoryWriterInit(writer.as_mut_ptr());
-        let mut writer = writer.assume_init();
-        picture.writer = Some(w::WebPMemoryWrite);
-        picture.custom_ptr = (&raw mut writer).cast();
-        let ok = w::WebPEncode(&config, &mut picture) != 0;
-        let code = picture.error_code;
-        w::WebPPictureFree(&mut picture);
-        if !ok {
+            if !ok {
+                w::WebPMemoryWriterClear(&mut writer);
+                return Err(format!("WebP: encoding failed ({code:?})"));
+            }
+            let bytes = std::slice::from_raw_parts(writer.mem, writer.size).to_vec();
             w::WebPMemoryWriterClear(&mut writer);
-            return Err(format!("WebP: encoding failed ({code:?})"));
-        }
-        let bytes = std::slice::from_raw_parts(writer.mem, writer.size).to_vec();
-        w::WebPMemoryWriterClear(&mut writer);
-        bytes
-    };
+            bytes
+        })
+    })?;
 
     if s.discord {
-        return animated(&bitstream, &rgba, img, meta, s.discord_invert);
+        return super::timing::step("Add Discord frame and metadata", || {
+            animated(&bitstream, &rgba, img, meta, s.discord_invert)
+        });
     }
     let chunks: Vec<(&std::ffi::CStr, &[u8])> = [
         (c"ICCP", img.icc.as_deref()),
@@ -173,7 +177,7 @@ pub fn encode(img: &Image, s: &Settings, meta: &super::meta::Metadata) -> Result
     if chunks.is_empty() {
         Ok(bitstream)
     } else {
-        with_chunks(&bitstream, &chunks)
+        super::timing::step("Add metadata", || with_chunks(&bitstream, &chunks))
     }
 }
 

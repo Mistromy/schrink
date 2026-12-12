@@ -181,7 +181,9 @@ fn graphics_hint() -> Option<String> {
         .map(|g| format!("graphics={} ({})", g.0, g.1))
         .collect();
     let file = crate::config::settings_path()
-        .map_or("settings.txt in %APPDATA%\\schrink".to_owned(), |p| p.display().to_string());
+        .map_or("settings.txt in %APPDATA%\\schrink".to_owned(), |p| {
+            p.display().to_string()
+        });
     Some(format!(
         "This is often the graphics driver. Schrink can use another graphics API: open\n{file}\n\
          in a text editor, change the line graphics={current} to {}, save it and start \
