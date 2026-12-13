@@ -3,7 +3,7 @@
 ; Non-commercial use only.
 
 #define MyAppName "Schrink"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "Mistromy"
 #define MyAppURL "https://github.com/mistromy/schrink"
 #define MyAppExeName "schrink.exe"
@@ -37,7 +37,7 @@ LicenseFile=D:\HAX\schrink\LICENSE.txt
 ;PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=D:\HAX\schrink
-OutputBaseFilename=Schrink-setup
+OutputBaseFilename=schrink-{#MyAppVersion}-setup
 SetupIconFile=D:\HAX\schrink\assets\logo.ico
 SolidCompression=yes
 WizardStyle=modern dynamic
