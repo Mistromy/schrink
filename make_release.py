@@ -30,7 +30,17 @@ def version() -> str:
 
 
 def released(ver: str) -> str | None:
-    """The git tag of this version, if it was released (v1.2.0, or v.1.2.0)."""
+    """The git tag of this version, if it was released (v1.2.0, or v.1.2.0).
+
+    Fetches the tags from GitHub first: a release made on GitHub's Releases page creates its
+    tag there only, and a normal `git pull` doesn't bring it down."""
+    try:
+        subprocess.run(["git", "fetch", "--tags", "--quiet"], cwd=ROOT, capture_output=True,
+                       text=True, check=True, timeout=30)
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        detail = getattr(e, "stderr", None) or e
+        print(f"WARNING: couldn't fetch the tags from GitHub ({str(detail).strip()}); "
+              "checking the local tags only.")
     try:
         tags = subprocess.run(["git", "tag", "-l"], cwd=ROOT, capture_output=True, text=True,
                               check=True).stdout.split()
