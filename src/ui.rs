@@ -419,12 +419,10 @@ pub struct App {
     graphics: String,
     /// The graphics API test, while it runs.
     gpu_test: Option<mpsc::Receiver<Vec<Measured>>>,
+    /// Ctrl+V reading the clipboard in the background: since when, and the file it gives.
+    pasting: Option<(Instant, mpsc::Receiver<Result<PathBuf, String>>)>,
     /// Time to build a frame on the CPU, smoothed, in ms.
     frame_ms: f32,
-    /// Ctrl+V was held last frame, so holding it pastes once.
-    paste_held: bool,
-    /// The same for Ctrl+C.
-    copy_held: bool,
     /// Frames drawn so far.
     frames: u32,
     /// The window, while its open animation is turned off (see splash::animations).
@@ -486,9 +484,8 @@ impl App {
             first_frame: true,
             gpu,
             gpu_test: None,
+            pasting: None,
             frame_ms: 0.0,
-            paste_held: false,
-            copy_held: false,
             frames: 0,
             hwnd,
             capture,
@@ -510,6 +507,7 @@ impl App {
     }
 
     fn open(&mut self, path: PathBuf) {
+        self.pasting = None;
         self.open_job = self.next_id();
         self.opening = Some(Instant::now());
         self.open_error = None;
@@ -799,40 +797,39 @@ impl App {
         }
     }
 
-    /// Ctrl+V outside a text field: a copied file, an image, or a path as text.
-    /// egui turns Ctrl+V into a text or image event, and into nothing at all when the
-    /// clipboard holds files copied in Explorer. So the keys are also read from Windows.
+    /// Ctrl+V outside a text field: a copied file, an image, or a path as text. Read in the
+    /// background: a large image takes a moment to read and write to the temp folder.
     fn paste_keys(&mut self, ctx: &egui::Context) {
-        let held = keys_held(b'V');
-        let pressed_now = held && !self.paste_held;
-        self.paste_held = held;
-        if ctx.egui_wants_keyboard_input() {
+        if let Some((_, rx)) = &self.pasting {
+            match rx.try_recv() {
+                Ok(Ok(path)) => self.open(path),
+                Ok(Err(e)) => {
+                    self.pasting = None;
+                    self.open_error = Some(e);
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => self.pasting = None,
+            }
+        }
+        if ctx.egui_wants_keyboard_input() || !shortcut(ctx, egui::Key::V) {
             return;
         }
-        let event = ctx.input(|i| {
-            i.events
-                .iter()
-                .any(|e| matches!(e, egui::Event::Paste(_) | egui::Event::PasteImage(_)))
+        self.open_error = None;
+        let (tx, rx) = mpsc::channel();
+        let (ctx, prefer) = (ctx.clone(), self.prefs.paste_as);
+        std::thread::spawn(move || {
+            let _ = tx.send(pasted(prefer));
+            ctx.request_repaint();
         });
-        if !event && !pressed_now {
-            return;
-        }
-        match pasted(self.prefs.paste_as) {
-            Ok(path) => self.open(path),
-            Err(e) => self.open_error = Some(e),
-        }
+        self.pasting = Some((Instant::now(), rx));
     }
 
     /// Ctrl+C outside a text field copies the right side's file, if that is turned on.
     fn copy_keys(&mut self, ctx: &egui::Context) {
-        let held = keys_held(b'C');
-        let pressed_now = held && !self.copy_held;
-        self.copy_held = held;
         if !self.prefs.copy_shortcut || ctx.egui_wants_keyboard_input() {
             return;
         }
-        let event = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
-        if (event || pressed_now) && self.right.current() {
+        if shortcut(ctx, egui::Key::C) && self.right.current() {
             self.act(false, Action::Save(Destination::Clipboard));
         }
     }
@@ -1092,6 +1089,7 @@ impl App {
 
     fn unload(&mut self) {
         self.open_job = self.next_id(); // ignores an image that is still opening
+        self.pasting = None;
         self.opening = None;
         self.open_error = None;
         self.left.reset();
@@ -1112,7 +1110,7 @@ impl App {
     fn right_top(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         let src = self.source.clone();
-        let loaded = src.is_some() || self.opening.is_some();
+        let loaded = src.is_some() || self.opening.is_some() || self.pasting.is_some();
         let (mut open, mut unload) = (false, false);
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1138,7 +1136,12 @@ impl App {
     fn side_top(&mut self, ui: &mut egui::Ui, left: bool) {
         let src = self.source.clone();
         let src = src.as_deref();
-        let opening = if left { None } else { self.opening };
+        let pasting = self.pasting.as_ref().map(|p| (p.0, "Pasting"));
+        let opening = if left {
+            None
+        } else {
+            pasting.or(self.opening.map(|t| (t, "Opening")))
+        };
         let shown = !left || self.left_encoded;
         let side = if left { &self.left } else { &self.right };
         let result = side.result.as_ref().filter(|_| shown);
@@ -1251,6 +1254,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        text_field_shortcuts(ctx, raw);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let frame_started = Instant::now();
         let ctx = ui.ctx().clone();
@@ -1585,15 +1592,42 @@ fn copy_file(original: &std::path::Path, ext: &str, bytes: &[u8]) -> Result<Stri
     Ok(name)
 }
 
-/// Ctrl and `key` are both held, as Windows sees it.
-fn keys_held(key: u8) -> bool {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetKeyState(key: i32) -> i16;
+/// Ctrl and `key` were pressed this frame; holding them counts once.
+fn shortcut(ctx: &egui::Context, key: egui::Key) -> bool {
+    ctx.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, modifiers, .. }
+                if *k == key && modifiers.command)
+        })
+    })
+}
+
+/// egui's own Ctrl+C, X and V handling is off (see main.rs): on Ctrl+V it read the whole
+/// clipboard image on the UI thread, which stalled the window and could make Schrink miss
+/// the paste. Text fields still need these keys, so they get them here.
+fn text_field_shortcuts(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    if !ctx.egui_wants_keyboard_input() {
+        return;
     }
-    const VK_CONTROL: i32 = 0x11;
-    // SAFETY: reads key state only.
-    unsafe { GetKeyState(VK_CONTROL) < 0 && GetKeyState(key as i32) < 0 }
+    for e in &mut raw.events {
+        let egui::Event::Key { key, pressed: true, modifiers, .. } = e else {
+            continue;
+        };
+        if !modifiers.command {
+            continue;
+        }
+        match key {
+            egui::Key::C => *e = egui::Event::Copy,
+            egui::Key::X => *e = egui::Event::Cut,
+            egui::Key::V => {
+                let text = arboard::Clipboard::new().and_then(|mut c| c.get_text());
+                if let Ok(text) = text {
+                    *e = egui::Event::Paste(text.replace("\r\n", "\n"));
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Name of the file a pasted image is written to, in the temp folder, without extension.
@@ -1651,7 +1685,7 @@ fn stats(
     ui: &mut egui::Ui,
     side: &Side,
     result: Option<&Encoded>,
-    opening: Option<Instant>,
+    opening: Option<(Instant, &str)>,
     measure: bool,
     actions: &mut Vec<Action>,
 ) {
@@ -1663,10 +1697,10 @@ fn stats(
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_width(150.0);
-            if let Some(t) = opening {
+            if let Some((t, doing)) = opening {
                 ui.horizontal(|ui| {
                     ui.add(Spinner::new());
-                    text(ui, format!("Opening… {} s", t.elapsed().as_secs()), weak);
+                    text(ui, format!("{doing}… {} s", t.elapsed().as_secs()), weak);
                 });
                 ui.label(" ");
             } else if side.busy {

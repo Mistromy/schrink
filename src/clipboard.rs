@@ -242,13 +242,22 @@ mod tests {
     #[ignore]
     fn clipboard_now() {
         use std::time::Instant;
+        // What egui does on its own on Ctrl+V when the clipboard has no text.
+        let t = Instant::now();
+        let mut board = arboard::Clipboard::new().unwrap();
+        let text = board.get_text().is_ok();
+        let img = board.get_image().map(|i| (i.width, i.height));
+        drop(board);
+        println!("egui's own read: text {text}, image {img:?} in {:?}", t.elapsed());
         let t = Instant::now();
         let Some(p) = super::image(super::PasteAs::default()).unwrap() else {
             panic!("no image found on the clipboard ({:?})", t.elapsed());
         };
         println!("read: .{} {} bytes in {:?}", p.ext, p.bytes.len(), t.elapsed());
         let path = std::env::temp_dir().join(format!("schrink-clipboard-test.{}", p.ext));
+        let t = Instant::now();
         std::fs::write(&path, &p.bytes).unwrap();
+        println!("written to the temp folder in {:?}", t.elapsed());
         let t = Instant::now();
         let cancel = crate::codec::jxl::Cancel::default();
         match crate::pixels::open(&path, 16384, &cancel) {

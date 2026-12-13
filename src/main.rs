@@ -83,6 +83,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport,
         wgpu_options: gpu,
+        // Schrink handles Ctrl+C, X and V itself; see ui::text_field_shortcuts.
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     let result = eframe::run_native(
