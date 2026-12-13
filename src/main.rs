@@ -46,10 +46,20 @@ fn main() -> eframe::Result {
     let mut gpu = egui_wgpu::WgpuConfiguration::default();
     // WGPU_BACKEND still overrides.
     let backend = choose_backend(&mut stored);
-    if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut gpu.wgpu_setup
-        && wgpu::Backends::from_env().is_none()
-    {
-        setup.instance_descriptor.backends = backend;
+    if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut gpu.wgpu_setup {
+        if wgpu::Backends::from_env().is_none() {
+            setup.instance_descriptor.backends = backend;
+        }
+        // egui caps textures at 8192 px, which halved the original of a 10000 px image while
+        // the encoded side showed full detail. Ask for the largest the GPU supports
+        // (16384 or 32768 on most cards).
+        let egui_default = setup.device_descriptor.clone();
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut desc = egui_default(adapter);
+            desc.required_limits.max_texture_dimension_2d =
+                adapter.limits().max_texture_dimension_2d.max(8192);
+            desc
+        });
     }
     // Queue one frame instead of egui's default two, so what is dragged stays one frame
     // closer to the mouse.

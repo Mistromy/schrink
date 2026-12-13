@@ -196,6 +196,48 @@ mod tests {
         }
     }
 
+    /// Times reading each image format from the real clipboard, in the order given by
+    /// CLIP_ORDER (default dib,png,dibv5,jpeg), plus decoding it. Run right after a fresh copy:
+    /// the source program may only make a format when first asked.
+    /// cargo test --release clipboard_formats -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn clipboard_formats() {
+        use std::time::Instant;
+        let order = std::env::var("CLIP_ORDER").unwrap_or("dib,png,dibv5,jpeg".into());
+        let named = |name: &str| {
+            let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            unsafe { super::RegisterClipboardFormatW(wide.as_ptr()) }
+        };
+        for f in order.split(',') {
+            let id = match f {
+                "dib" => super::CF_DIB,
+                "dibv5" => super::CF_DIBV5,
+                "png" => named("image/png"),
+                "jpeg" => named("image/jpeg"),
+                _ => continue,
+            };
+            let t = Instant::now();
+            let clipboard = super::Open::new().expect("clipboard busy");
+            let opened = t.elapsed();
+            let bytes = clipboard.read(id);
+            drop(clipboard);
+            let read = t.elapsed();
+            let Some(bytes) = bytes else {
+                println!("{f:6} not on the clipboard");
+                continue;
+            };
+            let t = Instant::now();
+            let file = if f.starts_with("dib") { bmp_file(&bytes).unwrap() } else { bytes.clone() };
+            let decoded = image::load_from_memory(&file).map(|i| (i.width(), i.height()));
+            println!(
+                "{f:6} {:>11} bytes  open {opened:>9.1?}  read {read:>9.1?}  decode {:>9.1?}  {decoded:?}",
+                bytes.len(),
+                t.elapsed()
+            );
+        }
+    }
+
     /// A 2 x 2 bitmap as a clipboard would hold it: `header` bytes of header, then pixels.
     fn dib(header: u32, bits: u16, compression: u32, masks_in_header: bool) -> Vec<u8> {
         let mut d = vec![0u8; header as usize];
