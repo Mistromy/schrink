@@ -33,33 +33,58 @@ pub struct Pasted {
     pub ext: &'static str,
 }
 
-/// The clipboard's image, best format first: a PNG (lossless, keeps transparency, and
-/// usually much smaller), then the 32-bit bitmap (keeps transparency), then the plain one.
-/// None when the clipboard holds no image; an error when it stays busy.
-pub fn image() -> Result<Option<Pasted>, String> {
-    let png_names = ["PNG", "image/png"].map(|name| {
-        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
-        // SAFETY: a null-terminated name; registering an existing name returns its id.
-        unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
-    });
+/// Which of the clipboard's formats a pasted image is read in.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum PasteAs {
+    /// Uncompressed with transparency: fastest from PureRef (it compresses the others on
+    /// request: a PNG of a large board takes seconds).
+    #[default]
+    Bitmap32,
+    Bitmap24,
+    Png,
+    /// Lossy: compressing it again adds to its artefacts.
+    Jpeg,
+}
+
+impl PasteAs {
+    /// Each choice, its key in settings.txt and its name in Settings.
+    pub const ALL: [(Self, &'static str, &'static str); 4] = [
+        (Self::Bitmap32, "bitmap32", "32-bit bitmap"),
+        (Self::Bitmap24, "bitmap24", "24-bit bitmap"),
+        (Self::Png, "png", "PNG"),
+        (Self::Jpeg, "jpeg", "JPEG"),
+    ];
+
+    pub fn key(self) -> &'static str {
+        Self::ALL.iter().find(|a| a.0 == self).map_or("", |a| a.1)
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|a| a.0 == self).map_or("", |a| a.2)
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.iter().find(|a| a.1 == key).map(|a| a.0)
+    }
+}
+
+/// The clipboard's image in the chosen format, or if it isn't there, the first of: the
+/// 32-bit bitmap, the 24-bit one, a PNG. None when the clipboard holds no image; an error
+/// when it stays busy.
+pub fn image(prefer: PasteAs) -> Result<Option<Pasted>, String> {
     let clipboard = Open::new().ok_or(
         "the clipboard is busy: another program is still using it (a large copy can take a \
          moment). Try pasting again.",
     )?;
-    for id in png_names.into_iter().filter(|&id| id != 0) {
-        if let Some(bytes) = clipboard.read(id).filter(|b| b.starts_with(b"\x89PNG")) {
-            return Ok(Some(Pasted { bytes, ext: "png" }));
-        }
-    }
-    for id in [CF_DIBV5, CF_DIB] {
-        if let Some(bmp) = clipboard.read(id).and_then(|dib| bmp_file(&dib)) {
-            return Ok(Some(Pasted {
-                bytes: bmp,
-                ext: "bmp",
-            }));
-        }
-    }
-    Ok(None)
+    let order = [prefer, PasteAs::Bitmap32, PasteAs::Bitmap24, PasteAs::Png];
+    Ok(order.into_iter().find_map(|f| clipboard.image(f)))
+}
+
+/// The id of a format known by name, such as "image/png".
+fn named(name: &str) -> u32 {
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: a null-terminated name; registering an existing name returns its id.
+    unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
 }
 
 /// The clipboard, open until dropped.
@@ -77,6 +102,29 @@ impl Open {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         None
+    }
+
+    /// The image in one format, as file bytes, if the clipboard has it.
+    fn image(&self, format: PasteAs) -> Option<Pasted> {
+        let file = |names: &[&str], signature: &[u8], ext| {
+            names
+                .iter()
+                .map(|n| named(n))
+                .filter(|&id| id != 0)
+                .find_map(|id| self.read(id).filter(|b| b.starts_with(signature)))
+                .map(|bytes| Pasted { bytes, ext })
+        };
+        let bitmap = |id| {
+            self.read(id)
+                .and_then(|dib| bmp_file(&dib))
+                .map(|bytes| Pasted { bytes, ext: "bmp" })
+        };
+        match format {
+            PasteAs::Bitmap32 => bitmap(CF_DIBV5),
+            PasteAs::Bitmap24 => bitmap(CF_DIB),
+            PasteAs::Png => file(&["PNG", "image/png"], b"\x89PNG", "png"),
+            PasteAs::Jpeg => file(&["JFIF", "image/jpeg", "image/jpg"], b"\xFF\xD8", "jpg"),
+        }
     }
 
     /// A copy of the data in `format`, if the clipboard has it.
@@ -158,6 +206,22 @@ pub fn bmp_file(dib: &[u8]) -> Option<Vec<u8>> {
             dib[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
         }
     }
+    // Some programs leave the alpha at zero everywhere, which would paste an invisible
+    // image: then it has no transparency.
+    let compression = u32_at(&dib, 16)?;
+    if header >= 108
+        && bits == 32
+        && compression == BI_BITFIELDS
+        && let Some(alpha) = u32_at(&dib, 52).filter(|&m| m != 0)
+    {
+        let pixels = dib.get(header + palette..)?;
+        let none = pixels
+            .chunks_exact(4)
+            .all(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]]) & alpha == 0);
+        if none {
+            dib[52..56].copy_from_slice(&0u32.to_le_bytes());
+        }
+    }
     let total = 14 + dib.len();
     let mut file = Vec::with_capacity(total);
     file.extend_from_slice(b"BM");
@@ -179,7 +243,7 @@ mod tests {
     fn clipboard_now() {
         use std::time::Instant;
         let t = Instant::now();
-        let Some(p) = super::image().unwrap() else {
+        let Some(p) = super::image(super::PasteAs::default()).unwrap() else {
             panic!("no image found on the clipboard ({:?})", t.elapsed());
         };
         println!("read: .{} {} bytes in {:?}", p.ext, p.bytes.len(), t.elapsed());
@@ -229,7 +293,24 @@ mod tests {
             };
             let t = Instant::now();
             let file = if f.starts_with("dib") { bmp_file(&bytes).unwrap() } else { bytes.clone() };
-            let decoded = image::load_from_memory(&file).map(|i| (i.width(), i.height()));
+            let img = image::load_from_memory(&file);
+            let elapsed = t.elapsed();
+            if let Ok(i) = &img
+                && i.color().has_alpha()
+            {
+                let a = i.to_rgba8();
+                let (mut clear, mut part) = (0u64, 0u64);
+                for p in a.pixels() {
+                    match p.0[3] {
+                        0 => clear += 1,
+                        255 => {}
+                        _ => part += 1,
+                    }
+                }
+                println!("       alpha: {clear} transparent, {part} partly, of {}", a.len() / 4);
+            }
+            let decoded = img.map(|i| (i.width(), i.height()));
+            let t = std::time::Instant::now() - elapsed;
             println!(
                 "{f:6} {:>11} bytes  open {opened:>9.1?}  read {read:>9.1?}  decode {:>9.1?}  {decoded:?}",
                 bytes.len(),
@@ -283,6 +364,17 @@ mod tests {
         d.extend_from_slice(&[0, 0, 255, 64, 0, 0, 255, 64, 0, 0, 255, 64, 0, 0, 255, 64]);
         let img = decode(&bmp_file(&d).unwrap());
         assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 64]);
+    }
+
+    /// A 32-bit bitmap whose alpha is zero everywhere pastes opaque, not invisible.
+    #[test]
+    fn bitmap_zero_alpha_is_opaque() {
+        for compression in [3, 0] {
+            let mut d = dib(124, 32, compression, true);
+            d.extend_from_slice(&[0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0]);
+            let img = decode(&bmp_file(&d).unwrap());
+            assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255], "compression {compression}");
+        }
     }
 
     /// The plain 24-bit bitmap every program offers; rows padded to 4 bytes.

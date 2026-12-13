@@ -674,6 +674,13 @@ Colour profile only: no EXIF or XMP at all, the smallest files. The colour profi
 
 The rotation tag is set to upright whenever the pixels were already turned upright, so viewers do not turn the image twice. GIF stores no metadata.";
 
+pub const PASTE_AS: &str = "Which of the clipboard's copies of an image Ctrl+V reads. Programs usually offer several; if the chosen one isn't there, Schrink takes the 32-bit bitmap, then the 24-bit one, then a PNG.
+
+32-bit bitmap: uncompressed, keeps transparency. The default, and the fastest: from PureRef a large board arrives in about a tenth of a second.
+24-bit bitmap: the same without transparency.
+PNG: keeps transparency, but programs like PureRef compress it when asked, which takes seconds for a large board.
+JPEG: small and quick, but lossy: no transparency, and compressing it again adds to its artefacts.";
+
 pub const JPEG_REPACK: &str = "\
 Lossless: repacks the JPEG without decoding it, like jpegtran. Every pixel stays exactly the \
 same; only how the data is stored changes: optimised Huffman tables, and progressive scans if \

@@ -103,6 +103,8 @@ struct Prefs {
     metadata: meta::Keep,
     /// Ctrl+C copies the right side's file.
     copy_shortcut: bool,
+    /// Which clipboard format a pasted image is read in, when it is there.
+    paste_as: crate::clipboard::PasteAs,
 }
 
 impl Prefs {
@@ -121,6 +123,10 @@ impl Prefs {
                 .and_then(meta::Keep::from_key)
                 .unwrap_or_default(),
             copy_shortcut: stored.get("copy_shortcut").unwrap_or(true),
+            paste_as: stored
+                .get_str("paste_as")
+                .and_then(crate::clipboard::PasteAs::from_key)
+                .unwrap_or_default(),
         }
     }
 
@@ -131,6 +137,7 @@ impl Prefs {
         stored.set("score", self.measure);
         stored.set("metadata", self.metadata.key());
         stored.set("copy_shortcut", self.copy_shortcut);
+        stored.set("paste_as", self.paste_as.key());
     }
 }
 
@@ -810,7 +817,7 @@ impl App {
         if !event && !pressed_now {
             return;
         }
-        match pasted() {
+        match pasted(self.prefs.paste_as) {
             Ok(path) => self.open(path),
             Err(e) => self.open_error = Some(e),
         }
@@ -976,6 +983,18 @@ impl App {
                 });
                 ui.checkbox(&mut p.copy_shortcut, "Ctrl+C copies the compressed file")
                     .on_hover_text("Like the copy button next to Save: the file itself, so pasting                                     into Explorer, Discord or a chat gives the compressed file.");
+                ui.horizontal(|ui| {
+                    let label = ui.label("Paste images as");
+                    help::attach(&label, help::PASTE_AS);
+                    egui::ComboBox::from_id_salt("paste as pref")
+                        .selected_text(p.paste_as.name())
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for (f, _, name) in crate::clipboard::PasteAs::ALL {
+                                ui.selectable_value(&mut p.paste_as, f, name);
+                            }
+                        });
+                });
                 ui.separator();
                 ui.weak("Right-click a setting to reset it. Ctrl+Z undoes, Ctrl+Y redoes.");
                 ui.horizontal(|ui| {
@@ -1582,14 +1601,14 @@ const PASTED: &str = "pasted";
 
 /// The clipboard as a file to open: a copied file, an image (saved to the temp folder as
 /// the PNG or bitmap it was), or text naming a file.
-fn pasted() -> Result<PathBuf, String> {
+fn pasted(prefer: crate::clipboard::PasteAs) -> Result<PathBuf, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     if let Ok(files) = clipboard.get().file_list()
         && let Some(first) = files.into_iter().next()
     {
         return Ok(first);
     }
-    if let Some(image) = crate::clipboard::image()? {
+    if let Some(image) = crate::clipboard::image(prefer)? {
         let dir = std::env::temp_dir().join("schrink");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let path = dir.join(format!("{PASTED}.{}", image.ext));
