@@ -1577,11 +1577,11 @@ fn keys_held(key: u8) -> bool {
     unsafe { GetKeyState(VK_CONTROL) < 0 && GetKeyState(key as i32) < 0 }
 }
 
-/// Name of the file a pasted image is written to, in the temp folder.
-const PASTED: &str = "pasted.png";
+/// Name of the file a pasted image is written to, in the temp folder, without extension.
+const PASTED: &str = "pasted";
 
-/// The clipboard as a file to open: a copied file, an image (written to a temporary PNG),
-/// or text naming a file.
+/// The clipboard as a file to open: a copied file, an image (saved to the temp folder as
+/// the PNG or bitmap it was), or text naming a file.
 fn pasted() -> Result<PathBuf, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     if let Ok(files) = clipboard.get().file_list()
@@ -1589,18 +1589,12 @@ fn pasted() -> Result<PathBuf, String> {
     {
         return Ok(first);
     }
-    if let Ok(image) = clipboard.get_image() {
+    if let Some(image) = crate::clipboard::image()? {
         let dir = std::env::temp_dir().join("schrink");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let path = dir.join(PASTED);
-        image::save_buffer(
-            &path,
-            &image.bytes,
-            image.width as u32,
-            image.height as u32,
-            image::ExtendedColorType::Rgba8,
-        )
-        .map_err(|e| format!("could not keep the pasted image: {e}"))?;
+        let path = dir.join(format!("{PASTED}.{}", image.ext));
+        std::fs::write(&path, image.bytes)
+            .map_err(|e| format!("could not keep the pasted image: {e}"))?;
         return Ok(path);
     }
     if let Ok(text) = clipboard.get_text() {
