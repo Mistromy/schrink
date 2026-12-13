@@ -5,7 +5,8 @@
 - Cargo.toml: the `version = "..."` line under [package] (not the libraries' versions).
   Cargo.lock follows on the next build; crash reports and make_release.py read it from here.
 - installer.iss: `#define MyAppVersion "..."`.
-- changelog/<version>.md: created with an "Unreleased" heading if it doesn't exist yet.
+- changelog/<version>.md: created with its "# Changelog [<version>]" heading if it doesn't
+  exist yet.
 
 Checks both files before writing either, so a bump is never half done. Only edits files:
 nothing is committed, tagged or pushed.
@@ -86,7 +87,7 @@ def main() -> int:
         print(f"changelog/{new}.md already exists, left as it is.")
     else:
         CHANGELOG.mkdir(exist_ok=True)
-        write(notes, f"# Changelog\n\n## [{new}] - Unreleased\n")
+        write(notes, f"# Changelog [{new}]\n")
         print(f"changelog/{new}.md created.")
     print("Cargo.lock updates on the next build. Nothing was committed.")
     return 0

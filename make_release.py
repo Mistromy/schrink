@@ -1,6 +1,8 @@
 """Collects the files for a release into release/, which installer.iss packs.
 
 Run after `cargo build --release`:  python make_release.py
+With --zip (or -z): also packs release/ into dist/schrink-<version>-windows-x64.zip, files
+at the top of the zip (Windows already extracts into a folder named after the zip).
 
 - release/: schrink.exe, its DLLs, LICENSE.txt, THIRD_PARTY_LICENSES.txt and README.md.
 - symbols/<version>/schrink.pdb: kept for reading crash logs with symbolize.py; not shipped
@@ -10,12 +12,15 @@ Files are copied, not moved, so target/release keeps working for `cargo run`.
 """
 import re
 import shutil
+import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 BUILD = ROOT / "target" / "release"
 OUT = ROOT / "release"
+DIST = ROOT / "dist"
 
 
 def version() -> str:
@@ -24,11 +29,27 @@ def version() -> str:
     return m.group(1) if m else "unknown"
 
 
+def released(ver: str) -> str | None:
+    """The git tag of this version, if it was released (v1.2.0, or v.1.2.0)."""
+    try:
+        tags = subprocess.run(["git", "tag", "-l"], cwd=ROOT, capture_output=True, text=True,
+                              check=True).stdout.split()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return next((t for t in (f"v{ver}", f"v.{ver}") if t in tags), None)
+
+
 def ask(question: str) -> bool:
     return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
 
 
 def main() -> int:
+    args = sys.argv[1:]
+    zip_it = any(a in ("--zip", "-z") for a in args)
+    unknown = [a for a in args if a not in ("--zip", "-z")]
+    if unknown:
+        print(f"Unknown: {' '.join(unknown)}. Use --zip (or -z) to also make the zip.")
+        return 1
     ver = version()
     exe = BUILD / "schrink.exe"
     if not exe.exists():
@@ -44,6 +65,17 @@ def main() -> int:
         if not ask("Use the old build anyway?"):
             print("Stopped. Run `cargo build --release` first.")
             return 1
+
+    # A released version's symbols belong to the build that was shipped: keep them.
+    keep_symbols = False
+    tag = released(ver)
+    if tag and (ROOT / "symbols" / ver / "schrink.pdb").exists():
+        print(f"WARNING: {ver} is already released (tag {tag}); its saved symbols would be "
+              "replaced by this build's.\nBump the version first: python bump_version.py <next>")
+        if not ask("Continue without replacing the symbols?"):
+            print("Stopped. Nothing was changed.")
+            return 1
+        keep_symbols = True
 
     if OUT.exists() and any(OUT.iterdir()):
         count = sum(1 for _ in OUT.iterdir())
@@ -73,11 +105,25 @@ def main() -> int:
             print(f"  release/{f.name}")
 
     pdb = BUILD / "schrink.pdb"
-    if pdb.exists():
+    if keep_symbols:
+        print(f"  symbols/{ver}/schrink.pdb left as it was (the released build's)")
+    elif pdb.exists():
         dest = ROOT / "symbols" / ver
         dest.mkdir(parents=True, exist_ok=True)
         shutil.copy2(pdb, dest / pdb.name)
         print(f"  symbols/{ver}/schrink.pdb (keep it, don't ship it)")
+
+    if zip_it:
+        DIST.mkdir(exist_ok=True)
+        archive = DIST / f"schrink-{ver}-windows-x64.zip"
+        replaced = archive.exists()
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+            for f in sorted(OUT.iterdir()):
+                if f.is_file():
+                    z.write(f, f.name)
+        size = archive.stat().st_size / 1e6
+        note = " (replaced the old one)" if replaced else ""
+        print(f"  dist/{archive.name}, {size:.1f} MB{note}")
 
     print(f"\nDone: Schrink {ver}. Next: build the installer from installer.iss.")
     return 0

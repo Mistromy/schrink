@@ -401,7 +401,9 @@ pub struct App {
     /// The left side shows an encode instead of the original.
     left_encoded: bool,
     source: Option<Arc<Source>>,
-    opening: Option<Instant>,
+    /// Since when the image is opening, and the word shown: "Opening", or "Pasting" from
+    /// Ctrl+V on, so the timer runs on instead of starting again.
+    opening: Option<(Instant, &'static str)>,
     open_job: u64,
     open_error: Option<String>,
     last_id: u64,
@@ -509,7 +511,7 @@ impl App {
     fn open(&mut self, path: PathBuf) {
         self.pasting = None;
         self.open_job = self.next_id();
-        self.opening = Some(Instant::now());
+        self.opening = Some((Instant::now(), "Opening"));
         self.open_error = None;
         self.left.reset();
         // Opening runs on the right side's worker, which stops its encode.
@@ -802,7 +804,11 @@ impl App {
     fn paste_keys(&mut self, ctx: &egui::Context) {
         if let Some((_, rx)) = &self.pasting {
             match rx.try_recv() {
-                Ok(Ok(path)) => self.open(path),
+                Ok(Ok(path)) => {
+                    let started = self.pasting.as_ref().map(|p| p.0);
+                    self.open(path);
+                    self.opening = started.map(|t| (t, "Pasting"));
+                }
                 Ok(Err(e)) => {
                     self.pasting = None;
                     self.open_error = Some(e);
@@ -1140,7 +1146,7 @@ impl App {
         let opening = if left {
             None
         } else {
-            pasting.or(self.opening.map(|t| (t, "Opening")))
+            pasting.or(self.opening)
         };
         let shown = !left || self.left_encoded;
         let side = if left { &self.left } else { &self.right };

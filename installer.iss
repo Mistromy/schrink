@@ -3,7 +3,7 @@
 ; Non-commercial use only.
 
 #define MyAppName "Schrink"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.2.1"
 #define MyAppPublisher "Mistromy"
 #define MyAppURL "https://github.com/mistromy/schrink"
 #define MyAppExeName "schrink.exe"
@@ -36,7 +36,7 @@ LicenseFile=D:\HAX\schrink\LICENSE.txt
 ; Uncomment the following line to run in non administrative install mode (install for current user only).
 ;PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
-OutputDir=D:\HAX\schrink
+OutputDir=D:\HAX\schrink\dist
 OutputBaseFilename=schrink-{#MyAppVersion}-setup
 SetupIconFile=D:\HAX\schrink\assets\logo.ico
 SolidCompression=yes

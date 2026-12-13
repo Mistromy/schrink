@@ -3,6 +3,7 @@
 __pycache__/
 /docs
 /release
+/dist
 *.exe
 *.dll
 *.7z
