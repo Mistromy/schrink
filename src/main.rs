@@ -3,11 +3,13 @@
 mod clipboard;
 mod codec;
 mod config;
+mod context_menu;
 mod controls;
 mod crash;
 mod gpu_test;
 mod help;
 mod pixels;
+mod setup;
 mod splash;
 mod ui;
 mod viewer;
