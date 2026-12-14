@@ -14,6 +14,7 @@ Simple, fast rust program to compress photos into common formats with a preview
 - make image savable in discord gif picker (webp only)
 - color palette control for png & gif compression
 - copy/paste support
+- Explorer Context Menu buttons
 
 Supported output formats:
 - avif
