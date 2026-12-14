@@ -431,6 +431,8 @@ pub struct App {
     hwnd: Option<isize>,
     /// Save a screenshot here for the splash, then quit (SCHRINK_CAPTURE_SPLASH).
     capture: Option<PathBuf>,
+    /// Adding Schrink to Windows 11's right-click menu.
+    setup: crate::setup::Setup,
 }
 
 impl App {
@@ -461,7 +463,10 @@ impl App {
         if let Some(h) = hwnd {
             crate::splash::animations(h, false);
         }
+        let file = std::env::args_os().nth(1);
+        let setup = crate::setup::Setup::new(&stored, file.is_some(), capture.is_some());
         let mut app = Self {
+            setup,
             graphics,
             viewer: Viewer::new(rs),
             right,
@@ -493,7 +498,7 @@ impl App {
             capture,
         };
         // A file dropped onto the exe arrives as an argument.
-        if let Some(path) = std::env::args_os().nth(1) {
+        if let Some(path) = file {
             app.open(path.into());
         }
         Ok(app)
@@ -950,6 +955,7 @@ impl App {
             .unwrap_or(&running)
             .to_owned();
         let mut test_again = false;
+        let setup = &mut self.setup;
         egui::Window::new("Settings")
             .open(&mut open)
             .resizable(false)
@@ -998,6 +1004,8 @@ impl App {
                             }
                         });
                 });
+                ui.separator();
+                setup.settings_section(ui);
                 ui.separator();
                 ui.weak("Right-click a setting to reset it. Ctrl+Z undoes, Ctrl+Y redoes.");
                 ui.horizontal(|ui| {
@@ -1250,7 +1258,9 @@ impl App {
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("⚙ Settings").clicked() {
+                    let settings = ui.button("⚙ Settings");
+                    self.setup.settings_button(&settings);
+                    if settings.clicked() {
                         self.prefs_open = !self.prefs_open;
                     }
                 });
@@ -1320,6 +1330,8 @@ impl eframe::App for App {
         }
 
         self.prefs_window(&ctx);
+        self.setup
+            .show(&ctx, &mut self.stored, self.frames > SPLASH_FRAMES + 1);
         if self.first_frame {
             self.first_frame = false;
             self.startup.first_frame = self.created.elapsed();

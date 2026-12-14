@@ -3,7 +3,7 @@
 ; Non-commercial use only.
 
 #define MyAppName "Schrink"
-#define MyAppVersion "1.2.1"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "Mistromy"
 #define MyAppURL "https://github.com/mistromy/schrink"
 #define MyAppExeName "schrink.exe"
@@ -59,3 +59,8 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#DoubleAmp(MyAppName)}}"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+; Schrink's entry in Windows 11's right-click menu (written by Schrink into Custom Context
+; Menu's folder, Store version), so no dead entry is left behind.
+Type: files; Name: "{localappdata}\Packages\7061touchwp.CustomContextMenu_m9vp3t2f55f5t\LocalState\custom_commands\Schrink.json"
